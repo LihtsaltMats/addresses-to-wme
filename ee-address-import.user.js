@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         EE aadressid
 // @namespace    ee-waze-aadressid
-// @version      0.3.0
+// @version      0.3.2
 // @description  Eesti hooneaadresside lisamine WME-sse: majanumbrid, RPP-d ja kohad
 // @match        https://www.waze.com/*editor*
 // @match        https://beta.waze.com/*editor*
@@ -44,7 +44,8 @@
     saveEvery: 100,         // unsaved edits before a save reminder / auto stop
     autoPause: 500,         // ms between automatic additions
     lockRank: 1,            // shows as level 2 in WME
-    dataWait: 6000,         // ms: longest wait for map data after moving
+    dataWait: 10000,        // ms: longest wait for map data after moving
+    dataQuiet: 600,         // ms: no map data events for this long = area loaded
   };
 
   // Road types used to find the nearest road: no freeways or ramps.
@@ -362,6 +363,7 @@
         if (dist <= CFG.sameNumberRadius && !loose) {
           loose = hit(false, `numbriga ${rec.house} koht on juba ${Math.round(dist)} m kaugusel`
             + ` (tänav: ${a.street && a.street.name ? a.street.name : 'puudub'}) – kontrolli`);
+          loose.street = a.street && a.street.name;
         }
       }
     }
@@ -416,6 +418,19 @@
       const want = normStreet(rec.street);
       const own = nearby.filter(s => STREET_ROAD_TYPES.has(s.seg.roadType) && s.names.some(n => normStreet(n) === want));
       const found = await findExisting(rec, p, own);
+      if (found && !found.exact && found.kind === 'venue') {
+        // Same number, another street: offer to correct the street if ADS's street is in Waze.
+        const named = own[0] || segmentsAround(p, 0).find(s => s.names.some(n => normStreet(n) === want));
+        const city = findCity(rec, nearby);
+        if (named && !city.error) {
+          const streetName = named.names.find(n => normStreet(n) === want);
+          return {
+            color: 'yellow', action: 'fixStreet', existing: found, streetName, city: city.name, cityObj: city.city,
+            text: `numbriga ${rec.house} koht on ${Math.round(found.dist)} m kaugusel tänaval „${found.street || 'puudub'}”;`
+              + ` ADS-is on tänav „${rec.street}” – paranda tänav`,
+          };
+        }
+      }
       if (found) return existingDecision(found, rec, p, nearest);
 
       if (nearest && !nearest.names.some(n => normStreet(n) === want)) {
@@ -498,6 +513,14 @@
 
   function apply(rec, d) {
     const p = [rec.lon, rec.lat];
+    if (d.action === 'fixStreet') {
+      const venueId = d.existing.id;
+      sdk.DataModel.Venues.updateAddress({
+        venueId, addressData: placeAddress(d, { streetName: d.streetName, houseNumber: rec.house }),
+      });
+      sdk.Editing.setSelection({ selection: { ids: [venueId], objectType: 'venue' } });
+      return null;
+    }
     if (d.action === 'move') {
       const e = d.existing;
       sdk.DataModel.Venues.updateVenue({ venueId: e.id, geometry: pointGeom(d.spot) });
@@ -599,13 +622,50 @@
     } catch (e) { /* drawing is a help only */ }
   }
 
+  // WME loads an area in several fetches, and its first map-data-loaded event comes before the
+  // roads and places do (measured: event at 0.8 s, roads 1.1 s, places 1.16 s, last event 1.18 s).
+  // So both kinds of event count as activity: after moving, the script waits for the first
+  // map-data-loaded event and then until neither event has come for a short quiet period.
+  let lastDataArrival = 0;
+  let dataEvents = false;
+
+  function noteDataArrival(ev) {
+    if (!ev || ev.dataModelName === 'segments' || ev.dataModelName === 'venues') lastDataArrival = Date.now();
+  }
+
+  function trackDataArrivals() {
+    try {
+      sdk.Events.trackDataModelEvents({ dataModelName: 'segments' });
+      sdk.Events.trackDataModelEvents({ dataModelName: 'venues' });
+      sdk.Events.on({ eventName: 'wme-data-model-objects-added', eventHandler: noteDataArrival });
+      sdk.Events.on({ eventName: 'wme-map-data-loaded', eventHandler: () => noteDataArrival(null) });
+      dataEvents = true;
+    } catch (e) {
+      console.warn(SCRIPT_NAME, 'data-model events unavailable, using a fixed wait', e);
+    }
+  }
+
+  /** Resolves once no map data has arrived for `quiet` ms, or at `deadline`. */
+  function dataQuiet(quiet, deadline) {
+    return new Promise(resolve => {
+      const check = () => {
+        const wait = Math.min(lastDataArrival + quiet, deadline) - Date.now();
+        if (wait <= 0) resolve(); else setTimeout(check, wait);
+      };
+      check();
+    });
+  }
+
   async function moveTo(rec) {
     const c = sdk.Map.getMapCenter();
     if (sdk.Map.getZoomLevel() >= CFG.zoom && distance([c.lon, c.lat], [rec.lon, rec.lat]) < CFG.viewRadius / 2) return;
+    const deadline = Date.now() + CFG.dataWait;
     const loaded = sdk.Events.once({ eventName: 'wme-map-data-loaded' });
     sdk.Map.setMapCenter({ lonLat: { lon: rec.lon, lat: rec.lat }, zoomLevel: CFG.zoom });
     await Promise.race([loaded, sleep(CFG.dataWait)]);
-    await sleep(300);
+    noteDataArrival(null);                       // the first load event starts the quiet period
+    if (dataEvents) await dataQuiet(CFG.dataQuiet, deadline);
+    else await sleep(1000);
   }
 
   function inView(rec) {
@@ -615,7 +675,7 @@
 
   // ------------------------------------------------------------------ queue flow
 
-  const ACTIONS = new Set(['hn', 'rpp', 'venue', 'move']);
+  const ACTIONS = new Set(['hn', 'rpp', 'venue', 'move', 'fixStreet']);
 
   function pending(rec) {
     return !S.progress[rec.adr_id];
@@ -637,7 +697,7 @@
     if (d.status === 'exists') setProgress(rec.adr_id, 'exists');
     if (d.action === 'held') holdForStreet(rec);
     drawCurrent(rec, d);
-    render();
+    render('');
     return d;
   }
 
@@ -661,6 +721,7 @@
           return show(nextIndex(S.pos));
         }
         if (d.action === 'move') { render('Nihutatud – kontrolli ja vajuta Järgmine.'); return null; }
+        if (d.action === 'fixStreet') { render('Tänav parandatud – kontrolli ja vajuta Järgmine.'); return null; }
         render('Lisatud – kontrolli ja vajuta Järgmine.');
       } catch (e) {
         render(`Viga: ${e.message || e}`);
@@ -892,7 +953,9 @@
   function primaryLabel(cur) {
     const d = cur && cur.decision;
     if (!d || cur.applied || !ACTIONS.has(d.action)) return 'Järgmine';
-    return d.action === 'move' ? 'Nihuta' : 'Lisa';
+    if (d.action === 'move') return 'Nihuta';
+    if (d.action === 'fixStreet') return 'Paranda tänav';
+    return 'Lisa';
   }
 
   async function onClick(ev) {
@@ -1005,6 +1068,7 @@
     pane.addEventListener('change', onChange);
 
     initLayer();
+    trackDataArrivals();
     shortcut('go', 'lisa / järgmine', 'A+g', () => go());
     shortcut('exists', 'on olemas', 'A+e', () => markExists());
     shortcut('skip', 'jäta vahele', 'A+x', () => skip());
@@ -1036,7 +1100,7 @@
 
   // For tests outside WME.
   if (typeof module !== 'undefined') {
-    module.exports = { apply, placeSpot, entryPoint, normStreet, normCity, normCounty, wantedCity, nearestOnLine, orderQueue, houseKey, evaluate,
+    module.exports = { dataQuiet, _dataArrived: () => noteDataArrival(null), apply, placeSpot, entryPoint, normStreet, normCity, normCounty, wantedCity, nearestOnLine, orderQueue, houseKey, evaluate,
       loadProgress, onSaved, setProgress, _setSdk: s => { sdk = s; }, _state: S };
   }
 })();
