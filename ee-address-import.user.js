@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         EE aadressid
 // @namespace    ee-waze-aadressid
-// @version      0.1.2
+// @version      0.2.1
 // @description  Eesti hooneaadresside lisamine WME-sse: majanumbrid, RPP-d ja kohad
 // @match        https://www.waze.com/*editor*
 // @match        https://beta.waze.com/*editor*
@@ -32,10 +32,14 @@
     zoom: 18,
     nearRadius: 200,        // m: segments considered around an address
     venueRadius: 60,        // m: existing places checked around an address
+    sameNumberRadius: 40,   // m: a place with the same number this close counts as found, whatever its street
+    nudgeMin: 1,            // m: an existing house number or place further than this from the number is moved onto it
+    nudgeMax: 30,           // m: ...but only if it is closer than this
     sameRoadSlack: 5,       // m: own street counts as nearest if within this of the nearest road
     farHouseNumber: 150,    // m: a house number this far from its street needs a look (yellow)
     viewRadius: 250,        // m: "in view" for accept-in-view and auto mode
-    entryPullback: 2,       // m: entry point moved from the road towards the building
+    entryOffset: 5,         // m: RPP/venue arrival point this far off the road, towards the place
+                            //    (never more than halfway), so moving the road doesn't move it
     saveEvery: 100,         // unsaved edits before a save reminder / auto stop
     autoPause: 500,         // ms between automatic additions
     lockRank: 1,            // shows as level 2 in WME
@@ -119,12 +123,14 @@
     return Math.hypot(x, y);
   }
 
-  /** A point on the road, moved a little towards the building. */
+  /** Arrival point for an RPP or venue: off the road, towards the place. `near` is the
+   *  closest point on the road, relative to the place p. */
   function entryPoint(near, p) {
     const P = projector(p[0], p[1]);
     const [x, y] = near.xy, len = Math.hypot(x, y);
-    if (len <= CFG.entryPullback) return near.point;
-    const k = (len - CFG.entryPullback) / len;
+    if (len < 0.5) return near.point;
+    const off = Math.min(CFG.entryOffset, len / 2);
+    const k = (len - off) / len;
     return P.from([x * k, y * k]);
   }
 
@@ -309,37 +315,65 @@
     return { error: `${matches.length} Waze'i linna nimega „${base}” – vali linn käsitsi` };
   }
 
-  async function existsAlready(rec, p, streetSegs) {
+  const normNum = h => (h || '').toLowerCase().replace(/\s+/g, '');
+
+  /**
+   * The house number or place already in Waze for this address, or null.
+   * Returns {exact, text, kind: 'venue'|'hn', id, dist}. exact = same number and street (or
+   * same place name); not exact = same number close by but another or no street.
+   */
+  async function findExisting(rec, p, streetSegs) {
+    let loose = null;
     for (const v of sdk.DataModel.Venues.getAll()) {
       const c = geomPoint(v.geometry);
-      if (!c || distance(p, c) > CFG.venueRadius) continue;
+      if (!c) continue;
+      const dist = distance(p, c);
+      if (dist > CFG.venueRadius) continue;
+      // Point places (RPPs and venues) are moved onto the number, so editors can see where the
+      // address is, also when a venue later becomes a house with a number. Area places stay.
+      const hit = (exact, text) => ({ exact, text, kind: 'venue', id: v.id, dist,
+        canMove: v.geometry.type === 'Point' });
+      let a = null;
+      try { a = sdk.DataModel.Venues.getAddress({ venueId: v.id }); } catch (e) { /* ignore */ }
+      const street = a && a.street && a.street.name ? normStreet(a.street.name) : '';
       if (rec.kind === 'place') {
-        if (normStreet(v.name) === normStreet(rec.short)) return `koht „${v.name}” on juba olemas`;
+        if (normStreet(v.name) === normStreet(rec.short)) return hit(true, `koht „${v.name}” on juba olemas`);
         // The old import script sometimes stored a place name as the street of an RPP.
-        let a = null;
-        try { a = sdk.DataModel.Venues.getAddress({ venueId: v.id }); } catch (e) { /* ignore */ }
-        const st = a && a.street && normStreet(a.street.name);
-        if (st && (st === normStreet(rec.short) || st === normStreet(rec.place))) {
-          return `koht „${rec.short}” on juba olemas (vanem kuju)`;
+        if (street && (street === normStreet(rec.short) || street === normStreet(rec.place))) {
+          return hit(true, `koht „${rec.short}” on juba olemas (vanem kuju)`);
         }
-      } else {
-        let a = null;
-        try { a = sdk.DataModel.Venues.getAddress({ venueId: v.id }); } catch (e) { /* ignore */ }
-        if (a && a.houseNumber && a.houseNumber.toLowerCase() === (rec.house || '').toLowerCase()
-            && a.street && normStreet(a.street.name) === normStreet(rec.street)) {
-          return `koht aadressiga ${rec.short} on juba olemas`;
+      } else if (a && normNum(a.houseNumber) === normNum(rec.house)) {
+        if (street === normStreet(rec.street)) return hit(true, `koht aadressiga ${rec.short} on juba olemas`);
+        if (dist <= CFG.sameNumberRadius && !loose) {
+          loose = hit(false, `numbriga ${rec.house} koht on juba ${Math.round(dist)} m kaugusel`
+            + ` (tänav: ${a.street && a.street.name ? a.street.name : 'puudub'}) – kontrolli`);
         }
       }
     }
     if (rec.kind === 'street' && streetSegs.length) {
       try {
         const hns = await sdk.DataModel.HouseNumbers.fetchHouseNumbers({ segmentIds: streetSegs.map(s => s.seg.id) });
-        if (hns.some(h => (h.number || '').toLowerCase() === (rec.house || '').toLowerCase())) {
-          return `majanumber ${rec.house} on juba tänaval`;
+        const h = hns.find(x => normNum(x.number) === normNum(rec.house));
+        if (h) {
+          const dist = h.geometry ? distance(p, h.geometry.coordinates) : 0;
+          return { exact: true, text: `majanumber ${rec.house} on juba tänaval`, kind: 'hn', id: h.id, dist, canMove: true };
         }
       } catch (e) { /* no house numbers loaded */ }
     }
-    return null;
+    return loose;
+  }
+
+  /** A decision for an address that is already in Waze: skip it, or move a house number,
+   *  RPP or point venue that sits off the number onto it. */
+  function existingDecision(found) {
+    if (!found.exact) return { color: 'red', action: 'none', text: found.text };
+    if (found.canMove && found.dist > CFG.nudgeMin && found.dist <= CFG.nudgeMax) {
+      return {
+        color: 'green', action: 'move', existing: found,
+        text: `${found.text}; nihutan numbri peale (${found.dist.toFixed(1)} m)`,
+      };
+    }
+    return { color: 'red', action: 'none', text: found.text, status: 'exists' };
   }
 
   /**
@@ -355,8 +389,8 @@
     if (rec.kind === 'street') {
       const want = normStreet(rec.street);
       const own = nearby.filter(s => STREET_ROAD_TYPES.has(s.seg.roadType) && s.names.some(n => normStreet(n) === want));
-      const exists = await existsAlready(rec, p, own);
-      if (exists) return { color: 'red', action: 'none', text: exists, status: 'exists' };
+      const found = await findExisting(rec, p, own);
+      if (found) return existingDecision(found);
 
       if (nearest && !nearest.names.some(n => normStreet(n) === want)) {
         logMismatch(rec, roads.slice(0, 3).flatMap(s => s.names));
@@ -388,8 +422,8 @@
     }
 
     // Place name: a venue.
-    const exists = await existsAlready(rec, p, []);
-    if (exists) return { color: 'red', action: 'none', text: exists, status: 'exists' };
+    const found = await findExisting(rec, p, []);
+    if (found) return existingDecision(found);
     const city = findCity(rec, nearby);
     if (city.error) return { color: 'red', action: 'none', text: city.error };
     return {
@@ -418,6 +452,12 @@
 
   function apply(rec, d) {
     const p = [rec.lon, rec.lat];
+    if (d.action === 'move') {
+      const e = d.existing;
+      if (e.kind === 'hn') sdk.DataModel.HouseNumbers.moveHouseNumber({ houseNumberId: e.id, point: pointGeom(p) });
+      else sdk.DataModel.Venues.updateVenue({ venueId: e.id, geometry: pointGeom(p) });
+      return null;
+    }
     if (d.action === 'hn') {
       sdk.DataModel.HouseNumbers.addHouseNumber({ number: rec.house, point: pointGeom(p), segmentId: d.segmentId });
       return null;
@@ -527,6 +567,8 @@
 
   // ------------------------------------------------------------------ queue flow
 
+  const ACTIONS = new Set(['hn', 'rpp', 'venue', 'move']);
+
   function pending(rec) {
     return !S.progress[rec.adr_id];
   }
@@ -561,18 +603,27 @@
     const cur = S.current;
     if (!cur) return show(nextIndex(S.pos));
     const d = cur.decision;
-    if (d && !cur.applied && (d.action === 'hn' || d.action === 'rpp' || d.action === 'venue')) {
+    if (d && !cur.applied && ACTIONS.has(d.action)) {
       try {
         apply(cur.rec, d);
         cur.applied = true;
         setProgress(cur.rec.adr_id, 'added');
-        render(d.action === 'hn' ? 'Majanumber lisatud.' : 'Lisatud – kontrolli ja vajuta uuesti Edasi.');
-        if (d.action === 'hn') return show(nextIndex(S.pos));
+        if (d.action === 'hn' || d.action === 'move') {
+          render(d.action === 'hn' ? 'Majanumber lisatud.' : 'Nihutatud numbri peale.');
+          return show(nextIndex(S.pos));
+        }
+        render('Lisatud – kontrolli ja vajuta Järgmine.');
       } catch (e) {
         render(`Viga: ${e.message || e}`);
       }
       return null;
     }
+    return show(nextIndex(S.pos));
+  }
+
+  /** You know this address is already in Waze. */
+  function markExists() {
+    if (S.current) setProgress(S.current.rec.adr_id, 'exists');
     return show(nextIndex(S.pos));
   }
 
@@ -611,7 +662,7 @@
     } finally {
       S.running = false;
     }
-    render(`Vaates lisati ${added} majanumbrit.`);
+    render(`Vaates lisati või nihutati ${added}.`);
   }
 
   /** Jump to the next pending address that is outside the current view. */
@@ -654,6 +705,7 @@
       render(`Peatatud vea tõttu: ${e.message || e}`);
     } finally {
       S.running = false;
+      render();              // show the buttons for a stopped run
     }
   }
 
@@ -758,9 +810,13 @@
                    <div class="eea-dec">${d ? esc(d.text) : '…'}</div>` : '<div class="eea-sub">Vali asula ja vajuta Edasi.</div>'}
         </div>
         <div class="eea-buttons">
-          ${mode === 'off' ? '<button data-a="back">Tagasi</button><button data-a="skip">Jäta vahele</button><button data-a="go" class="eea-primary">Edasi</button>' : ''}
-          ${mode === 'view' ? '<button data-a="accept" class="eea-primary">Lisa rohelised vaates</button><button data-a="area">Järgmine ala</button><button data-a="go">Edasi</button>' : ''}
-          ${mode === 'auto' ? (S.running ? '<button data-a="stop">Peata (Esc)</button>' : '<button data-a="auto" class="eea-primary">Käivita</button><button data-a="go">Edasi</button>') : ''}
+          ${S.running ? '<button data-a="stop" class="eea-primary">Peata (Esc)</button>' : `
+            ${mode === 'view' ? '<button data-a="accept" class="eea-primary">Lisa rohelised vaates</button><button data-a="area">Järgmine ala</button><br>' : ''}
+            ${mode === 'auto' ? `<button data-a="auto" class="eea-primary">${cur ? 'Jätka' : 'Käivita'}</button><br>` : ''}
+            ${mode === 'off' ? '<button data-a="back">Tagasi</button>' : ''}
+            <button data-a="skip">Jäta vahele</button>
+            ${cur ? '<button data-a="exists">On olemas</button>' : ''}
+            <button data-a="go"${mode === 'off' ? ' class="eea-primary"' : ''}>${primaryLabel(cur)}</button>`}
         </div>
         <div class="eea-msg">${esc(message)}</div>
         <details${missing.length ? ' open' : ''}><summary>Puuduvad tänavad (${missing.length})</summary>
@@ -780,6 +836,13 @@
       </div>`;
   }
 
+  /** "Lisa"/"Nihuta" while there is something to do here, otherwise "Järgmine". */
+  function primaryLabel(cur) {
+    const d = cur && cur.decision;
+    if (!d || cur.applied || !ACTIONS.has(d.action)) return 'Järgmine';
+    return d.action === 'move' ? 'Nihuta' : 'Lisa';
+  }
+
   async function onClick(ev) {
     const a = ev.target.closest('[data-a]');
     const street = ev.target.closest('[data-street]');
@@ -797,6 +860,7 @@
       await loadSettlement(val('county'), val('municipality'), val('settlement'));
     } else if (act === 'go') go();
     else if (act === 'skip') skip();
+    else if (act === 'exists') markExists();
     else if (act === 'back') back();
     else if (act === 'accept') acceptGreenInView();
     else if (act === 'area') nextArea();
@@ -886,7 +950,8 @@
     pane.addEventListener('change', onChange);
 
     initLayer();
-    shortcut('go', 'edasi', 'A+g', () => go());
+    shortcut('go', 'lisa / järgmine', 'A+g', () => go());
+    shortcut('exists', 'on olemas', 'A+e', () => markExists());
     shortcut('skip', 'jäta vahele', 'A+x', () => skip());
     shortcut('back', 'tagasi', 'A+b', () => back());
     shortcut('accept', 'lisa rohelised vaates', 'A+v', () => acceptGreenInView());
@@ -916,7 +981,7 @@
 
   // For tests outside WME.
   if (typeof module !== 'undefined') {
-    module.exports = { normStreet, normCity, normCounty, wantedCity, nearestOnLine, orderQueue, houseKey, evaluate,
+    module.exports = { entryPoint, normStreet, normCity, normCounty, wantedCity, nearestOnLine, orderQueue, houseKey, evaluate,
       loadProgress, onSaved, setProgress, _setSdk: s => { sdk = s; }, _state: S };
   }
 })();
