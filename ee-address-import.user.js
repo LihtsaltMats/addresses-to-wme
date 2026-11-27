@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         EE aadressid
 // @namespace    ee-waze-aadressid
-// @version      0.2.1
+// @version      0.3.0
 // @description  Eesti hooneaadresside lisamine WME-sse: majanumbrid, RPP-d ja kohad
 // @match        https://www.waze.com/*editor*
 // @match        https://beta.waze.com/*editor*
@@ -33,8 +33,9 @@
     nearRadius: 200,        // m: segments considered around an address
     venueRadius: 60,        // m: existing places checked around an address
     sameNumberRadius: 40,   // m: a place with the same number this close counts as found, whatever its street
-    nudgeMin: 1,            // m: an existing house number or place further than this from the number is moved onto it
+    nudgeMin: 2,            // m: an existing RPP/venue further than this from its spot may be moved (if allowed)
     nudgeMax: 30,           // m: ...but only if it is closer than this
+    navKeep: 3,             // m: an existing arrival point this close to the proposed one is kept
     sameRoadSlack: 5,       // m: own street counts as nearest if within this of the nearest road
     farHouseNumber: 150,    // m: a house number this far from its street needs a look (yellow)
     viewRadius: 250,        // m: "in view" for accept-in-view and auto mode
@@ -145,6 +146,12 @@
 
   const pointGeom = c => ({ type: 'Point', coordinates: c });
 
+  /** Where a new house number or place goes: the address point moved by the offset setting. */
+  function placeSpot(p) {
+    const east = Number(S.settings.offsetEast) || 0, north = Number(S.settings.offsetNorth) || 0;
+    return projector(p[0], p[1]).from([east, north]);
+  }
+
   // ------------------------------------------------------------------ ordering
 
   function houseKey(h) {
@@ -194,9 +201,17 @@
 
   // ------------------------------------------------------------------ state
 
+  const DEFAULT_SETTINGS = {
+    dataUrl: 'https://raw.githubusercontent.com/LihtsaltMats/addresses-to-wme/main/data/',
+    mode: 'off',
+    offsetEast: 3,          // m: new house numbers and places sit this far east of the address point
+    offsetNorth: 0,         // m: ...and this far north, so the number on the map stays readable
+    offerMoves: false,      // offer to move existing RPPs and venues onto their spot (always confirmed)
+  };
+
   let sdk = null;
   const S = {
-    settings: load('settings', { dataUrl: 'https://raw.githubusercontent.com/LihtsaltMats/addresses-to-wme/main/data/', mode: 'off' }),
+    settings: Object.assign({}, DEFAULT_SETTINGS, load('settings', {})),
     // adr_id -> status, for the loaded municipality:
     //   'added'   added this session, not yet saved
     //   'done'    added and saved
@@ -300,16 +315,16 @@
     if (!matches.length) return { error: `asulat „${rec.settlement}” pole Waze'is` };
     for (const s of nearby) {
       const hit = matches.find(c => c.name === s.city);
-      if (hit) return { name: hit.name };
+      if (hit) return { name: hit.name, city: hit };
     }
-    if (matches.length === 1) return { name: matches[0].name };
+    if (matches.length === 1) return { name: matches[0].name, city: matches[0] };
     const p = [rec.lon, rec.lat];
     const byDistance = matches
       .filter(c => c.geometry && c.geometry.coordinates)
       .map(c => ({ c, d: distance(p, c.geometry.coordinates) }))
       .sort((a, b) => a.d - b.d);
     if (byDistance.length && byDistance[0].d < 10000 && (byDistance.length === 1 || byDistance[1].d > 2 * byDistance[0].d)) {
-      return { name: byDistance[0].c.name, note: `${matches.length} sama nimega linna, valitud lähim – kontrolli` };
+      return { name: byDistance[0].c.name, city: byDistance[0].c, note: `${matches.length} sama nimega linna, valitud lähim – kontrolli` };
     }
     const base = matches[0].name.replace(/\s*\(.*\)\s*$/, '');
     return { error: `${matches.length} Waze'i linna nimega „${base}” – vali linn käsitsi` };
@@ -331,8 +346,8 @@
       if (dist > CFG.venueRadius) continue;
       // Point places (RPPs and venues) are moved onto the number, so editors can see where the
       // address is, also when a venue later becomes a house with a number. Area places stay.
-      const hit = (exact, text) => ({ exact, text, kind: 'venue', id: v.id, dist,
-        canMove: v.geometry.type === 'Point' });
+      const hit = (exact, text) => ({ exact, text, kind: 'venue', id: v.id, dist, coords: c,
+        canMove: v.geometry.type === 'Point', navigationPoints: v.navigationPoints || [] });
       let a = null;
       try { a = sdk.DataModel.Venues.getAddress({ venueId: v.id }); } catch (e) { /* ignore */ }
       const street = a && a.street && a.street.name ? normStreet(a.street.name) : '';
@@ -356,21 +371,32 @@
         const h = hns.find(x => normNum(x.number) === normNum(rec.house));
         if (h) {
           const dist = h.geometry ? distance(p, h.geometry.coordinates) : 0;
-          return { exact: true, text: `majanumber ${rec.house} on juba tänaval`, kind: 'hn', id: h.id, dist, canMove: true };
+          return { exact: true, text: `majanumber ${rec.house} on juba tänaval`, kind: 'hn', id: h.id, dist, canMove: false };
         }
       } catch (e) { /* no house numbers loaded */ }
     }
     return loose;
   }
 
-  /** A decision for an address that is already in Waze: skip it, or move a house number,
-   *  RPP or point venue that sits off the number onto it. */
-  function existingDecision(found) {
+  /**
+   * A decision for an address that is already in Waze. Normally it is skipped. With "offer
+   * moves" on, an RPP or point venue that sits off its spot is offered for moving (yellow,
+   * never automatic), and its arrival point is checked at the same time. House numbers are
+   * never moved.
+   */
+  function existingDecision(found, rec, p, nearest) {
     if (!found.exact) return { color: 'red', action: 'none', text: found.text };
-    if (found.canMove && found.dist > CFG.nudgeMin && found.dist <= CFG.nudgeMax) {
+    const spot = placeSpot(p);
+    const off = found.coords ? distance(spot, found.coords) : 0;
+    if (S.settings.offerMoves && found.canMove && off > CFG.nudgeMin && found.dist <= CFG.nudgeMax) {
+      const entry = nearest ? entryPoint(nearest.near, p) : null;
+      const primary = found.navigationPoints.find(n => n.isPrimary) || found.navigationPoints[0];
+      const navOk = !entry || (primary && primary.point && distance(primary.point.coordinates, entry) <= CFG.navKeep);
       return {
-        color: 'green', action: 'move', existing: found,
-        text: `${found.text}; nihutan numbri peale (${found.dist.toFixed(1)} m)`,
+        color: 'yellow', action: 'move', existing: found, spot, newEntry: navOk ? null : entry,
+        target: navOk ? null : entry,
+        text: `${found.text}; nihuta ${off.toFixed(1)} m oma kohale`
+          + (navOk ? ', sissepääs on korras' : `; uus sissepääs ${nearest.names[0] || 'nimetu'} tee äärde`),
       };
     }
     return { color: 'red', action: 'none', text: found.text, status: 'exists' };
@@ -390,7 +416,7 @@
       const want = normStreet(rec.street);
       const own = nearby.filter(s => STREET_ROAD_TYPES.has(s.seg.roadType) && s.names.some(n => normStreet(n) === want));
       const found = await findExisting(rec, p, own);
-      if (found) return existingDecision(found);
+      if (found) return existingDecision(found, rec, p, nearest);
 
       if (nearest && !nearest.names.some(n => normStreet(n) === want)) {
         logMismatch(rec, roads.slice(0, 3).flatMap(s => s.names));
@@ -415,7 +441,7 @@
       if (!nearest) return { color: 'red', action: 'none', text: 'lähedal pole sõidetavat teed' };
       const streetName = anywhere.names.find(n => normStreet(n) === want);
       return {
-        color: 'yellow', action: 'rpp', city: city.name, streetName, entry: entryPoint(nearest.near, p), target: nearest.near.point,
+        color: 'yellow', action: 'rpp', city: city.name, cityObj: city.city, streetName, entry: entryPoint(nearest.near, p), target: nearest.near.point,
         text: `RPP: lähim tee on ${nearest.names[0] || 'nimetu'} (${Math.round(nearest.near.dist)} m), mitte ${rec.street}`
           + (city.note ? `; ${city.note}` : ''),
       };
@@ -423,11 +449,11 @@
 
     // Place name: a venue.
     const found = await findExisting(rec, p, []);
-    if (found) return existingDecision(found);
+    if (found) return existingDecision(found, rec, p, nearest);
     const city = findCity(rec, nearby);
     if (city.error) return { color: 'red', action: 'none', text: city.error };
     return {
-      color: 'yellow', action: 'venue', city: city.name, entry: nearest ? entryPoint(nearest.near, p) : null,
+      color: 'yellow', action: 'venue', city: city.name, cityObj: city.city, entry: nearest ? entryPoint(nearest.near, p) : null,
       target: nearest ? nearest.near.point : null,
       text: `koht „${rec.short}”` + (nearest ? `, sissepääs teelt ${nearest.names[0] || 'nimetu'}` : ', teed pole lähedal')
         + (city.note ? `; ${city.note}` : ''),
@@ -450,38 +476,60 @@
 
   // ------------------------------------------------------------------ edits
 
+  /** Address data for a place. WME needs the state (county) and country with a city name. */
+  function placeAddress(d, extra) {
+    const c = d.cityObj || {};
+    let stateId = c.stateId;
+    if (stateId == null) {
+      try { const st = sdk.DataModel.States.getTopState(); stateId = st && st.id; } catch (e) { /* none */ }
+    }
+    const a = { cityName: d.city, ...extra };
+    if (stateId != null) a.stateId = stateId;
+    if (c.countryId != null) a.countryId = c.countryId;
+    return a;
+  }
+
+  function setArrival(venueId, point) {
+    sdk.DataModel.Venues.replaceNavigationPoints({
+      venueId,
+      navigationPoints: [{ point: pointGeom(point), isEntry: true, isExit: true, isPrimary: true, name: '' }],
+    });
+  }
+
   function apply(rec, d) {
     const p = [rec.lon, rec.lat];
     if (d.action === 'move') {
       const e = d.existing;
-      if (e.kind === 'hn') sdk.DataModel.HouseNumbers.moveHouseNumber({ houseNumberId: e.id, point: pointGeom(p) });
-      else sdk.DataModel.Venues.updateVenue({ venueId: e.id, geometry: pointGeom(p) });
+      sdk.DataModel.Venues.updateVenue({ venueId: e.id, geometry: pointGeom(d.spot) });
+      if (d.newEntry) setArrival(e.id, d.newEntry);
+      sdk.Editing.setSelection({ selection: { ids: [e.id], objectType: 'venue' } });
       return null;
     }
     if (d.action === 'hn') {
-      sdk.DataModel.HouseNumbers.addHouseNumber({ number: rec.house, point: pointGeom(p), segmentId: d.segmentId });
+      sdk.DataModel.HouseNumbers.addHouseNumber({ number: rec.house, point: pointGeom(placeSpot(p)), segmentId: d.segmentId });
       return null;
     }
     if (d.action === 'rpp' || d.action === 'venue') {
       const venueId = String(sdk.DataModel.Venues.addVenue({
-        category: d.action === 'rpp' ? 'RESIDENTIAL' : 'OTHER', geometry: pointGeom(p),
+        category: d.action === 'rpp' ? 'RESIDENTIAL' : 'OTHER', geometry: pointGeom(placeSpot(p)),
       }));
-      if (d.action === 'rpp') {
-        const v = sdk.DataModel.Venues.getById({ venueId });
-        if (v && !v.isResidential) sdk.DataModel.Venues.updateVenueIsResidential({ venueId, isResidential: true });
-        sdk.DataModel.Venues.updateAddress({
-          venueId, addressData: { cityName: d.city, streetName: d.streetName, houseNumber: rec.house },
-        });
-        sdk.DataModel.Venues.updateVenue({ venueId, lockRank: CFG.lockRank });
-      } else {
-        sdk.DataModel.Venues.updateVenue({ venueId, name: rec.short, lockRank: CFG.lockRank });
-        sdk.DataModel.Venues.updateAddress({ venueId, addressData: { cityName: d.city, streetName: '' } });
-      }
-      if (d.entry) {
-        sdk.DataModel.Venues.replaceNavigationPoints({
-          venueId,
-          navigationPoints: [{ point: pointGeom(d.entry), isEntry: true, isExit: true, isPrimary: true, name: '' }],
-        });
+      try {
+        if (d.action === 'rpp') {
+          const v = sdk.DataModel.Venues.getById({ venueId });
+          if (v && !v.isResidential) sdk.DataModel.Venues.updateVenueIsResidential({ venueId, isResidential: true });
+          sdk.DataModel.Venues.updateAddress({
+            venueId, addressData: placeAddress(d, { streetName: d.streetName, houseNumber: rec.house }),
+          });
+          sdk.DataModel.Venues.updateVenue({ venueId, lockRank: CFG.lockRank });
+        } else {
+          sdk.DataModel.Venues.updateVenue({ venueId, name: rec.short, lockRank: CFG.lockRank });
+          sdk.DataModel.Venues.updateAddress({ venueId, addressData: placeAddress(d, { streetName: '' }) });
+        }
+        if (d.entry) setArrival(venueId, d.entry);
+      } catch (e) {
+        // Never leave an empty place behind.
+        try { sdk.DataModel.Venues.deleteVenue({ venueId }); } catch (e2) { /* already gone */ }
+        throw e;
       }
       sdk.Editing.setSelection({ selection: { ids: [venueId], objectType: 'venue' } });
       if (d.action === 'venue') prefillGoogleLink(rec.short);
@@ -608,10 +656,11 @@
         apply(cur.rec, d);
         cur.applied = true;
         setProgress(cur.rec.adr_id, 'added');
-        if (d.action === 'hn' || d.action === 'move') {
-          render(d.action === 'hn' ? 'Majanumber lisatud.' : 'Nihutatud numbri peale.');
+        if (d.action === 'hn') {
+          render('Majanumber lisatud.');
           return show(nextIndex(S.pos));
         }
+        if (d.action === 'move') { render('Nihutatud – kontrolli ja vajuta Järgmine.'); return null; }
         render('Lisatud – kontrolli ja vajuta Järgmine.');
       } catch (e) {
         render(`Viga: ${e.message || e}`);
@@ -830,6 +879,9 @@
         <details><summary>Seaded</summary>
           <label>Andmete aadress<input data-k="dataUrl" type="text" value="${esc(S.settings.dataUrl)}"
             placeholder="https://raw.githubusercontent.com/kasutaja/repo/main/data/"></label>
+          <label>Uue majanumbri ja koha nihe idasse (m)<input data-k="offsetEast" type="number" step="0.5" value="${esc(S.settings.offsetEast)}"></label>
+          <label>…ja põhja (m)<input data-k="offsetNorth" type="number" step="0.5" value="${esc(S.settings.offsetNorth)}"></label>
+          <label><input data-k="offerMoves" type="checkbox"${S.settings.offerMoves ? ' checked' : ''}> Paku olemasolevate RPP-de ja kohtade nihutamist (alati kinnitusega)</label>
           <button data-a="saveSettings">Salvesta</button>
           <button data-a="resetSettlement">Lähtesta selle asula edenemine</button>
         </details>
@@ -880,6 +932,9 @@
       render();
     } else if (act === 'saveSettings') {
       S.settings.dataUrl = val('dataUrl').trim();
+      S.settings.offsetEast = parseFloat(val('offsetEast')) || 0;
+      S.settings.offsetNorth = parseFloat(val('offsetNorth')) || 0;
+      S.settings.offerMoves = !!(pane.querySelector('[data-k="offerMoves"]') || {}).checked;
       save('settings', S.settings);
       await loadIndex();
     } else if (act === 'resetSettlement') {
@@ -912,7 +967,7 @@
     .eea { font-size: 13px; }
     .eea h4 { margin: 4px 0 8px; }
     .eea label { display: block; margin: 4px 0; }
-    .eea select, .eea input[type=text] { width: 100%; box-sizing: border-box; }
+    .eea select, .eea input[type=text], .eea input[type=number] { width: 100%; box-sizing: border-box; }
     .eea-row button { margin-top: 4px; }
     .eea-meta, .eea-sub { color: #777; font-size: 12px; margin: 4px 0; }
     .eea-modes label { display: inline-block; margin-right: 10px; }
@@ -981,7 +1036,7 @@
 
   // For tests outside WME.
   if (typeof module !== 'undefined') {
-    module.exports = { entryPoint, normStreet, normCity, normCounty, wantedCity, nearestOnLine, orderQueue, houseKey, evaluate,
+    module.exports = { apply, placeSpot, entryPoint, normStreet, normCity, normCounty, wantedCity, nearestOnLine, orderQueue, houseKey, evaluate,
       loadProgress, onSaved, setProgress, _setSdk: s => { sdk = s; }, _state: S };
   }
 })();
