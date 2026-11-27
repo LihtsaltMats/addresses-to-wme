@@ -1,0 +1,922 @@
+// ==UserScript==
+// @name         EE aadressid
+// @namespace    ee-waze-aadressid
+// @version      0.1.2
+// @description  Eesti hooneaadresside lisamine WME-sse: majanumbrid, RPP-d ja kohad
+// @match        https://www.waze.com/*editor*
+// @match        https://beta.waze.com/*editor*
+// @exclude      https://www.waze.com/*user/editor*
+// @exclude      https://www.waze.com/dashboard/editor*
+// @grant        GM_xmlhttpRequest
+// @grant        GM_getValue
+// @grant        GM_setValue
+// @grant        unsafeWindow
+// @connect      raw.githubusercontent.com
+// @sandbox      JavaScript
+// @updateURL    https://raw.githubusercontent.com/LihtsaltMats/addresses-to-wme/main/ee-address-import.user.js
+// @downloadURL  https://raw.githubusercontent.com/LihtsaltMats/addresses-to-wme/main/ee-address-import.user.js
+// ==/UserScript==
+
+/* global GM_xmlhttpRequest, GM_getValue, GM_setValue, unsafeWindow */
+
+(function () {
+  'use strict';
+
+  // ------------------------------------------------------------------ settings
+
+  const SCRIPT_ID = 'ee-aadressid';
+  const SCRIPT_NAME = 'EE aadressid';
+  const STORE = 'eeAddr.';
+
+  const CFG = {
+    zoom: 18,
+    nearRadius: 200,        // m: segments considered around an address
+    venueRadius: 60,        // m: existing places checked around an address
+    sameRoadSlack: 5,       // m: own street counts as nearest if within this of the nearest road
+    farHouseNumber: 150,    // m: a house number this far from its street needs a look (yellow)
+    viewRadius: 250,        // m: "in view" for accept-in-view and auto mode
+    entryPullback: 2,       // m: entry point moved from the road towards the building
+    saveEvery: 100,         // unsaved edits before a save reminder / auto stop
+    autoPause: 500,         // ms between automatic additions
+    lockRank: 1,            // shows as level 2 in WME
+    dataWait: 6000,         // ms: longest wait for map data after moving
+  };
+
+  // Road types used to find the nearest road: no freeways or ramps.
+  const NEAREST_ROAD_TYPES = new Set([1, 2, 6, 7, 8, 17, 20, 22]);
+  // Road types that can carry an address's street name.
+  const STREET_ROAD_TYPES = new Set([1, 2, 3, 4, 6, 7, 8, 17, 20, 22]);
+
+  const COLORS = { green: '#2e9e44', yellow: '#e0a100', red: '#d03838', held: '#7a5cc7', grey: '#888' };
+
+  // ------------------------------------------------------------------ helpers
+
+  const sleep = ms => new Promise(r => setTimeout(r, ms));
+  // The page's window: WME's SDK lives there.
+  const pageWindow = typeof unsafeWindow !== 'undefined' ? unsafeWindow : (typeof window !== 'undefined' ? window : {});
+
+  // Tampermonkey's own storage: survives closing the browser and has no 5 MB limit.
+  const hasGM = typeof GM_getValue !== 'undefined' && typeof GM_setValue !== 'undefined';
+  function load(key, fallback) {
+    try {
+      if (hasGM) { const v = GM_getValue(STORE + key); return v === undefined ? fallback : v; }
+      const v = localStorage.getItem(STORE + key);
+      return v ? JSON.parse(v) : fallback;
+    } catch (e) { return fallback; }
+  }
+  function save(key, value) {
+    try {
+      if (hasGM) GM_setValue(STORE + key, value);
+      else localStorage.setItem(STORE + key, JSON.stringify(value));
+    } catch (e) { console.warn('EE aadressid: could not store', key, e); }
+  }
+
+  /** Street names compared without "tn", letter case or extra spaces. */
+  function normStreet(s) {
+    return (s || '').normalize('NFC').toLowerCase().replace(/\s+/g, ' ').trim().replace(/ tn$/, '');
+  }
+
+  /** "Vara küla" -> "vara"; "Villa (Haanja v)" -> "villa". */
+  function normCity(s) {
+    return (s || '').normalize('NFC').toLowerCase().replace(/\s*\(.*\)\s*$/, '')
+      .replace(/ (küla|alevik|alev|linn|linnaosa)$/, '').trim();
+  }
+
+  /** The Waze city name to look for, from an ADS record. */
+  function wantedCity(rec) {
+    const s = rec.settlement || '';
+    if (/ linnaosa$/.test(s)) return normCity(rec.municipality);   // Tallinn districts -> Tallinn
+    return normCity(s);
+  }
+
+  // Local metric projection around a point: good enough within a few hundred metres.
+  function projector(lon0, lat0) {
+    const kx = 111320 * Math.cos(lat0 * Math.PI / 180), ky = 110540;
+    return {
+      to: ([lon, lat]) => [(lon - lon0) * kx, (lat - lat0) * ky],
+      from: ([x, y]) => [lon0 + x / kx, lat0 + y / ky],
+    };
+  }
+
+  /** Nearest point on a polyline (lon/lat coordinates) to p, in metres. */
+  function nearestOnLine(coords, p) {
+    const P = projector(p[0], p[1]);
+    let best = { dist: Infinity, point: null };
+    for (let i = 0; i < coords.length - 1; i++) {
+      const [ax, ay] = P.to(coords[i]), [bx, by] = P.to(coords[i + 1]);
+      const dx = bx - ax, dy = by - ay, len2 = dx * dx + dy * dy;
+      let t = len2 ? -(ax * dx + ay * dy) / len2 : 0;
+      t = Math.max(0, Math.min(1, t));
+      const x = ax + t * dx, y = ay + t * dy, d = Math.hypot(x, y);
+      if (d < best.dist) best = { dist: d, xy: [x, y], point: P.from([x, y]) };
+    }
+    return best;
+  }
+
+  function distance(a, b) {
+    const P = projector(a[0], a[1]);
+    const [x, y] = P.to(b);
+    return Math.hypot(x, y);
+  }
+
+  /** A point on the road, moved a little towards the building. */
+  function entryPoint(near, p) {
+    const P = projector(p[0], p[1]);
+    const [x, y] = near.xy, len = Math.hypot(x, y);
+    if (len <= CFG.entryPullback) return near.point;
+    const k = (len - CFG.entryPullback) / len;
+    return P.from([x * k, y * k]);
+  }
+
+  function geomPoint(g) {
+    if (!g) return null;
+    if (g.type === 'Point') return g.coordinates;
+    const ring = g.type === 'Polygon' ? g.coordinates[0] : null;
+    if (!ring || !ring.length) return null;
+    const n = ring.length;
+    return [ring.reduce((s, c) => s + c[0], 0) / n, ring.reduce((s, c) => s + c[1], 0) / n];
+  }
+
+  const pointGeom = c => ({ type: 'Point', coordinates: c });
+
+  // ------------------------------------------------------------------ ordering
+
+  function houseKey(h) {
+    const m = /^(\d+)(.*)$/.exec(h || '');
+    return m ? [parseInt(m[1], 10), m[2].startsWith('/') ? 1 : 0, m[2]] : [1e9, 0, h || ''];
+  }
+  function cmpKey(a, b) {
+    for (let i = 0; i < a.length; i++) {
+      if (a[i] < b[i]) return -1;
+      if (a[i] > b[i]) return 1;
+    }
+    return 0;
+  }
+
+  /** Streets: odd numbers going up, then even coming back down. Places: nearest next. */
+  function orderQueue(recs) {
+    const streets = new Map(), places = [];
+    for (const r of recs) {
+      if (r.kind === 'street') {
+        if (!streets.has(r.street)) streets.set(r.street, []);
+        streets.get(r.street).push(r);
+      } else {
+        places.push(r);
+      }
+    }
+    const out = [];
+    for (const name of [...streets.keys()].sort((a, b) => a.localeCompare(b, 'et'))) {
+      const list = streets.get(name);
+      const odd = list.filter(r => houseKey(r.house)[0] % 2 === 1).sort((a, b) => cmpKey(houseKey(a.house), houseKey(b.house)));
+      const even = list.filter(r => houseKey(r.house)[0] % 2 !== 1).sort((a, b) => cmpKey(houseKey(b.house), houseKey(a.house)));
+      out.push(...odd, ...even);
+    }
+    let cur = out.length ? [out[out.length - 1].lon, out[out.length - 1].lat] : null;
+    const left = places.slice().sort((a, b) => (a.short || '').localeCompare(b.short || '', 'et'));
+    while (left.length) {
+      let bi = 0;
+      if (cur) {
+        let bd = Infinity;
+        left.forEach((r, i) => { const d = distance(cur, [r.lon, r.lat]); if (d < bd) { bd = d; bi = i; } });
+      }
+      const r = left.splice(bi, 1)[0];
+      out.push(r);
+      cur = [r.lon, r.lat];
+    }
+    return out;
+  }
+
+  // ------------------------------------------------------------------ state
+
+  let sdk = null;
+  const S = {
+    settings: load('settings', { dataUrl: 'https://raw.githubusercontent.com/LihtsaltMats/addresses-to-wme/main/data/', mode: 'off' }),
+    // adr_id -> status, for the loaded municipality:
+    //   'added'   added this session, not yet saved
+    //   'done'    added and saved
+    //   'exists'  already in Waze when checked
+    //   'skipped' skipped by you
+    progress: {},
+    progressKey: null,
+    mismatches: load('mismatches', []),   // {adr_id, address, ads, waze: []}
+    missing: load('missing', {}),         // "settlement|street" -> [adr_id]
+    index: null,
+    queue: [],
+    pos: -1,
+    current: null,                        // {rec, decision, applied}
+    running: false,
+    stop: false,
+  };
+
+  function setProgress(id, status) {
+    S.progress[id] = status;
+    if (S.progressKey) save(S.progressKey, S.progress);
+  }
+
+  /** Progress of one municipality. Additions that were never confirmed saved are
+   *  forgotten, so those addresses are checked again: if the save did happen, the live
+   *  check finds them on the map and marks them 'exists'. */
+  function loadProgress(county, municipality) {
+    S.progressKey = `progress:${county}|${municipality}`;
+    const stored = load(S.progressKey, {});
+    let unconfirmed = 0;
+    for (const [id, st] of Object.entries(stored)) {
+      if (st === 'added') { delete stored[id]; unconfirmed++; }
+    }
+    S.progress = stored;
+    save(S.progressKey, S.progress);
+    return unconfirmed;
+  }
+
+  /** After a successful save, this session's additions count as done. */
+  function onSaved(ev) {
+    if (!ev || ev.success !== true) {
+      render('Salvestamine ebaõnnestus – proovi uuesti. Salvestamata lisamised kontrollitakse järgmisel laadimisel uuesti.');
+      return;
+    }
+    let n = 0;
+    for (const [id, st] of Object.entries(S.progress)) if (st === 'added') { S.progress[id] = 'done'; n++; }
+    if (S.progressKey) save(S.progressKey, S.progress);
+    render(n ? `Salvestatud: ${n} aadressi kinnitatud.` : undefined);
+  }
+
+  // ------------------------------------------------------------------ live map checks
+
+  function segmentNames(segmentId) {
+    try {
+      const a = sdk.DataModel.Segments.getAddress({ segmentId });
+      const names = [];
+      if (a && a.street && a.street.name) names.push(a.street.name);
+      for (const alt of (a && a.altStreets) || []) if (alt.street && alt.street.name) names.push(alt.street.name);
+      return { names, city: a && a.city && a.city.name };
+    } catch (e) {
+      return { names: [], city: null };
+    }
+  }
+
+  /** Every loaded segment, with its distance to p and its street names. */
+  function segmentsAround(p, radius) {
+    const out = [];
+    for (const seg of sdk.DataModel.Segments.getAll()) {
+      if (!seg.geometry || !seg.geometry.coordinates) continue;
+      const near = nearestOnLine(seg.geometry.coordinates, p);
+      if (radius && near.dist > radius) continue;
+      out.push({ seg, near, ...segmentNames(seg.id) });
+    }
+    return out.sort((a, b) => a.near.dist - b.near.dist);
+  }
+
+  /** "Harju maakond" and "Harjumaa" -> "harju". Waze states in Estonia are counties. */
+  function normCounty(s) {
+    return (s || '').normalize('NFC').toLowerCase().replace(/ maakond$/, '').replace(/maa$/, '').trim();
+  }
+
+  /**
+   * The Waze city for an address: {name, note?} or {error}.
+   * The same settlement name is used in many municipalities and counties ("Villa (Lasva v)",
+   * "Villa (Haanja v)"), so the name alone is not enough:
+   *   1. only cities in the address's county (Waze state),
+   *   2. the one that nearby roads use,
+   *   3. the only one left, or a clearly nearest city centre (flagged),
+   *   4. otherwise nothing is guessed.
+   */
+  function findCity(rec, nearby) {
+    const want = wantedCity(rec);
+    if (!want) return { error: 'aadressil pole asulat' };
+    const county = normCounty(rec.county);
+    const matches = sdk.DataModel.Cities.getAll().filter(c => {
+      if (!c.name || normCity(c.name) !== want) return false;
+      if (c.stateId == null || !county) return true;
+      let st = null;
+      try { st = sdk.DataModel.States.getById({ stateId: c.stateId }); } catch (e) { /* not loaded */ }
+      return !st || !st.name || normCounty(st.name) === county;
+    });
+    if (!matches.length) return { error: `asulat „${rec.settlement}” pole Waze'is` };
+    for (const s of nearby) {
+      const hit = matches.find(c => c.name === s.city);
+      if (hit) return { name: hit.name };
+    }
+    if (matches.length === 1) return { name: matches[0].name };
+    const p = [rec.lon, rec.lat];
+    const byDistance = matches
+      .filter(c => c.geometry && c.geometry.coordinates)
+      .map(c => ({ c, d: distance(p, c.geometry.coordinates) }))
+      .sort((a, b) => a.d - b.d);
+    if (byDistance.length && byDistance[0].d < 10000 && (byDistance.length === 1 || byDistance[1].d > 2 * byDistance[0].d)) {
+      return { name: byDistance[0].c.name, note: `${matches.length} sama nimega linna, valitud lähim – kontrolli` };
+    }
+    const base = matches[0].name.replace(/\s*\(.*\)\s*$/, '');
+    return { error: `${matches.length} Waze'i linna nimega „${base}” – vali linn käsitsi` };
+  }
+
+  async function existsAlready(rec, p, streetSegs) {
+    for (const v of sdk.DataModel.Venues.getAll()) {
+      const c = geomPoint(v.geometry);
+      if (!c || distance(p, c) > CFG.venueRadius) continue;
+      if (rec.kind === 'place') {
+        if (normStreet(v.name) === normStreet(rec.short)) return `koht „${v.name}” on juba olemas`;
+        // The old import script sometimes stored a place name as the street of an RPP.
+        let a = null;
+        try { a = sdk.DataModel.Venues.getAddress({ venueId: v.id }); } catch (e) { /* ignore */ }
+        const st = a && a.street && normStreet(a.street.name);
+        if (st && (st === normStreet(rec.short) || st === normStreet(rec.place))) {
+          return `koht „${rec.short}” on juba olemas (vanem kuju)`;
+        }
+      } else {
+        let a = null;
+        try { a = sdk.DataModel.Venues.getAddress({ venueId: v.id }); } catch (e) { /* ignore */ }
+        if (a && a.houseNumber && a.houseNumber.toLowerCase() === (rec.house || '').toLowerCase()
+            && a.street && normStreet(a.street.name) === normStreet(rec.street)) {
+          return `koht aadressiga ${rec.short} on juba olemas`;
+        }
+      }
+    }
+    if (rec.kind === 'street' && streetSegs.length) {
+      try {
+        const hns = await sdk.DataModel.HouseNumbers.fetchHouseNumbers({ segmentIds: streetSegs.map(s => s.seg.id) });
+        if (hns.some(h => (h.number || '').toLowerCase() === (rec.house || '').toLowerCase())) {
+          return `majanumber ${rec.house} on juba tänaval`;
+        }
+      } catch (e) { /* no house numbers loaded */ }
+    }
+    return null;
+  }
+
+  /**
+   * What to do with one address, from the live map.
+   * Returns {color, action: 'hn'|'rpp'|'venue'|'held'|'none', text, ...}.
+   */
+  async function evaluate(rec) {
+    const p = [rec.lon, rec.lat];
+    const nearby = segmentsAround(p, CFG.nearRadius);
+    const roads = nearby.filter(s => NEAREST_ROAD_TYPES.has(s.seg.roadType));
+    const nearest = roads[0] || null;
+
+    if (rec.kind === 'street') {
+      const want = normStreet(rec.street);
+      const own = nearby.filter(s => STREET_ROAD_TYPES.has(s.seg.roadType) && s.names.some(n => normStreet(n) === want));
+      const exists = await existsAlready(rec, p, own);
+      if (exists) return { color: 'red', action: 'none', text: exists, status: 'exists' };
+
+      if (nearest && !nearest.names.some(n => normStreet(n) === want)) {
+        logMismatch(rec, roads.slice(0, 3).flatMap(s => s.names));
+      }
+      const ownNearest = own[0] || null;
+      if (ownNearest && (!nearest || ownNearest.near.dist <= nearest.near.dist + CFG.sameRoadSlack)) {
+        const far = ownNearest.near.dist > CFG.farHouseNumber;
+        return {
+          color: far ? 'yellow' : 'green', action: 'hn', segmentId: ownNearest.seg.id,
+          target: ownNearest.near.point,
+          text: `majanumber ${rec.house} tänavale ${ownNearest.names[0]} (${Math.round(ownNearest.near.dist)} m)`
+            + (far ? ' – kaugel, kontrolli' : ''),
+        };
+      }
+      // Is the street on any loaded segment, even far away?
+      const anywhere = ownNearest || segmentsAround(p, 0).find(s => s.names.some(n => normStreet(n) === want));
+      if (!anywhere) {
+        return { color: 'held', action: 'held', text: `tänavat „${rec.street}” pole Waze'is – nimeta segment` };
+      }
+      const city = findCity(rec, nearby);
+      if (city.error) return { color: 'red', action: 'none', text: city.error };
+      if (!nearest) return { color: 'red', action: 'none', text: 'lähedal pole sõidetavat teed' };
+      const streetName = anywhere.names.find(n => normStreet(n) === want);
+      return {
+        color: 'yellow', action: 'rpp', city: city.name, streetName, entry: entryPoint(nearest.near, p), target: nearest.near.point,
+        text: `RPP: lähim tee on ${nearest.names[0] || 'nimetu'} (${Math.round(nearest.near.dist)} m), mitte ${rec.street}`
+          + (city.note ? `; ${city.note}` : ''),
+      };
+    }
+
+    // Place name: a venue.
+    const exists = await existsAlready(rec, p, []);
+    if (exists) return { color: 'red', action: 'none', text: exists, status: 'exists' };
+    const city = findCity(rec, nearby);
+    if (city.error) return { color: 'red', action: 'none', text: city.error };
+    return {
+      color: 'yellow', action: 'venue', city: city.name, entry: nearest ? entryPoint(nearest.near, p) : null,
+      target: nearest ? nearest.near.point : null,
+      text: `koht „${rec.short}”` + (nearest ? `, sissepääs teelt ${nearest.names[0] || 'nimetu'}` : ', teed pole lähedal')
+        + (city.note ? `; ${city.note}` : ''),
+    };
+  }
+
+  function logMismatch(rec, wazeNames) {
+    if (S.mismatches.some(m => m.adr_id === rec.adr_id)) return;
+    S.mismatches.push({ adr_id: rec.adr_id, address: rec.full, ads: rec.street, waze: [...new Set(wazeNames)].slice(0, 3) });
+    save('mismatches', S.mismatches);
+  }
+
+  function holdForStreet(rec) {
+    const key = `${rec.settlement}|${rec.street}`;
+    const list = S.missing[key] || [];
+    if (!list.includes(rec.adr_id)) list.push(rec.adr_id);
+    S.missing[key] = list;
+    save('missing', S.missing);
+  }
+
+  // ------------------------------------------------------------------ edits
+
+  function apply(rec, d) {
+    const p = [rec.lon, rec.lat];
+    if (d.action === 'hn') {
+      sdk.DataModel.HouseNumbers.addHouseNumber({ number: rec.house, point: pointGeom(p), segmentId: d.segmentId });
+      return null;
+    }
+    if (d.action === 'rpp' || d.action === 'venue') {
+      const venueId = String(sdk.DataModel.Venues.addVenue({
+        category: d.action === 'rpp' ? 'RESIDENTIAL' : 'OTHER', geometry: pointGeom(p),
+      }));
+      if (d.action === 'rpp') {
+        const v = sdk.DataModel.Venues.getById({ venueId });
+        if (v && !v.isResidential) sdk.DataModel.Venues.updateVenueIsResidential({ venueId, isResidential: true });
+        sdk.DataModel.Venues.updateAddress({
+          venueId, addressData: { cityName: d.city, streetName: d.streetName, houseNumber: rec.house },
+        });
+        sdk.DataModel.Venues.updateVenue({ venueId, lockRank: CFG.lockRank });
+      } else {
+        sdk.DataModel.Venues.updateVenue({ venueId, name: rec.short, lockRank: CFG.lockRank });
+        sdk.DataModel.Venues.updateAddress({ venueId, addressData: { cityName: d.city, streetName: '' } });
+      }
+      if (d.entry) {
+        sdk.DataModel.Venues.replaceNavigationPoints({
+          venueId,
+          navigationPoints: [{ point: pointGeom(d.entry), isEntry: true, isExit: true, isPrimary: true, name: '' }],
+        });
+      }
+      sdk.Editing.setSelection({ selection: { ids: [venueId], objectType: 'venue' } });
+      if (d.action === 'venue') prefillGoogleLink(rec.short);
+      return venueId;
+    }
+    return null;
+  }
+
+  /** Opens the Google link search of the selected place and types its name. WME's page,
+   *  not the SDK: may stop working after a WME update. */
+  async function prefillGoogleLink(name) {
+    try {
+      await sleep(600);
+      const button = document.querySelector('#venue-edit-general .external-providers-control wz-button');
+      if (!button) return;
+      button.click();
+      await sleep(300);
+      const auto = document.querySelector('#venue-edit-general .external-providers-control wz-autocomplete');
+      const input = auto && auto.shadowRoot && auto.shadowRoot.querySelector('#text-input');
+      const field = input && input.shadowRoot && input.shadowRoot.querySelector('input[type="text"]');
+      if (!field) return;
+      field.value = name;
+      field.dispatchEvent(new Event('input', { bubbles: true }));
+    } catch (e) {
+      console.warn(SCRIPT_NAME, 'Google link prefill failed', e);
+    }
+  }
+
+  // ------------------------------------------------------------------ map
+
+  const LAYER = 'ee-aadressid';
+
+  function initLayer() {
+    try {
+      sdk.Map.addLayer({
+        layerName: LAYER,
+        styleContext: {
+          color: ({ feature }) => (feature && feature.properties && feature.properties.color) || COLORS.grey,
+          radius: ({ feature }) => (feature && feature.properties && feature.properties.role === 'target') ? 5 : 9,
+        },
+        styleRules: [{
+          style: {
+            pointRadius: '${radius}', fillColor: '${color}', fillOpacity: 0.35,
+            strokeColor: '${color}', strokeWidth: 3,
+          },
+        }],
+      });
+    } catch (e) {
+      console.warn(SCRIPT_NAME, 'layer', e);
+    }
+  }
+
+  function drawCurrent(rec, d) {
+    try {
+      sdk.Map.removeAllFeaturesFromLayer({ layerName: LAYER });
+      const color = COLORS[d ? d.color : 'grey'] || COLORS.grey;
+      sdk.Map.addFeatureToLayer({
+        layerName: LAYER,
+        feature: { id: `a${rec.adr_id}`, type: 'Feature', geometry: pointGeom([rec.lon, rec.lat]), properties: { color, role: 'address' } },
+      });
+      if (d && d.target) {
+        sdk.Map.addFeatureToLayer({
+          layerName: LAYER,
+          feature: { id: `t${rec.adr_id}`, type: 'Feature', geometry: pointGeom(d.target), properties: { color, role: 'target' } },
+        });
+      }
+    } catch (e) { /* drawing is a help only */ }
+  }
+
+  async function moveTo(rec) {
+    const c = sdk.Map.getMapCenter();
+    if (sdk.Map.getZoomLevel() >= CFG.zoom && distance([c.lon, c.lat], [rec.lon, rec.lat]) < CFG.viewRadius / 2) return;
+    const loaded = sdk.Events.once({ eventName: 'wme-map-data-loaded' });
+    sdk.Map.setMapCenter({ lonLat: { lon: rec.lon, lat: rec.lat }, zoomLevel: CFG.zoom });
+    await Promise.race([loaded, sleep(CFG.dataWait)]);
+    await sleep(300);
+  }
+
+  function inView(rec) {
+    const c = sdk.Map.getMapCenter();
+    return distance([c.lon, c.lat], [rec.lon, rec.lat]) <= CFG.viewRadius;
+  }
+
+  // ------------------------------------------------------------------ queue flow
+
+  function pending(rec) {
+    return !S.progress[rec.adr_id];
+  }
+
+  async function show(index, { move = true } = {}) {
+    if (index < 0 || index >= S.queue.length) {
+      S.current = null;
+      render('Järjekord on läbi.');
+      return null;
+    }
+    S.pos = index;
+    const rec = S.queue[index];
+    S.current = { rec, decision: null, applied: false };
+    render('Kontrollin…');
+    if (move) await moveTo(rec);
+    const d = await evaluate(rec);
+    S.current.decision = d;
+    if (d.status === 'exists') setProgress(rec.adr_id, 'exists');
+    if (d.action === 'held') holdForStreet(rec);
+    drawCurrent(rec, d);
+    render();
+    return d;
+  }
+
+  function nextIndex(from) {
+    for (let i = from + 1; i < S.queue.length; i++) if (pending(S.queue[i])) return i;
+    return -1;
+  }
+
+  /** Go: apply the proposal, or move on when there is nothing (more) to do. */
+  async function go() {
+    const cur = S.current;
+    if (!cur) return show(nextIndex(S.pos));
+    const d = cur.decision;
+    if (d && !cur.applied && (d.action === 'hn' || d.action === 'rpp' || d.action === 'venue')) {
+      try {
+        apply(cur.rec, d);
+        cur.applied = true;
+        setProgress(cur.rec.adr_id, 'added');
+        render(d.action === 'hn' ? 'Majanumber lisatud.' : 'Lisatud – kontrolli ja vajuta uuesti Edasi.');
+        if (d.action === 'hn') return show(nextIndex(S.pos));
+      } catch (e) {
+        render(`Viga: ${e.message || e}`);
+      }
+      return null;
+    }
+    return show(nextIndex(S.pos));
+  }
+
+  function skip() {
+    if (S.current) setProgress(S.current.rec.adr_id, 'skipped');
+    return show(nextIndex(S.pos));
+  }
+
+  function back() {
+    for (let i = S.pos - 1; i >= 0; i--) {
+      const st = S.progress[S.queue[i].adr_id];
+      if (st !== 'done' && st !== 'added') return show(i);
+    }
+    return null;
+  }
+
+  function saveLimitReached() {
+    try { return sdk.Editing.getUnsavedChangesCount() >= CFG.saveEvery; } catch (e) { return false; }
+  }
+
+  /** Accept every green address in view, without moving the map. */
+  async function acceptGreenInView() {
+    if (S.running) return;
+    S.running = true;
+    let added = 0;
+    try {
+      for (const rec of S.queue.slice()) {
+        if (!pending(rec) || !inView(rec)) continue;
+        if (saveLimitReached()) { render('Salvesta enne jätkamist (100 muudatust).'); break; }
+        const d = await evaluate(rec);
+        if (d.status === 'exists') { setProgress(rec.adr_id, 'exists'); continue; }
+        if (d.action === 'held') { holdForStreet(rec); continue; }
+        if (d.color !== 'green') continue;
+        try { apply(rec, d); setProgress(rec.adr_id, 'added'); added++; } catch (e) { console.warn(SCRIPT_NAME, e); }
+      }
+    } finally {
+      S.running = false;
+    }
+    render(`Vaates lisati ${added} majanumbrit.`);
+  }
+
+  /** Jump to the next pending address that is outside the current view. */
+  function nextArea() {
+    for (let i = 0; i < S.queue.length; i++) {
+      const rec = S.queue[i];
+      if (pending(rec) && !inView(rec)) return show(i);
+    }
+    render('Rohkem alasid pole.');
+    return null;
+  }
+
+  /** Auto mode: green addresses one after another, area by area. */
+  async function runAuto() {
+    if (S.running) return;
+    S.running = true;
+    S.stop = false;
+    const seen = new Set();          // addresses looked at in this run
+    const open = r => pending(r) && !seen.has(r.adr_id);
+    render('Automaatrežiim töötab – Esc peatab.');
+    try {
+      while (!S.stop) {
+        if (saveLimitReached()) { render('Peatatud: salvesta (100 muudatust).'); break; }
+        // Addresses already in view first, then the next one in queue order.
+        let i = S.queue.findIndex(r => open(r) && inView(r));
+        if (i < 0) i = S.queue.findIndex(open);
+        if (i < 0) { render('Järjekord on läbi.'); break; }
+        seen.add(S.queue[i].adr_id);
+        const d = await show(i);
+        if (!d) break;
+        if (d.action === 'none' || d.action === 'held') continue;     // nothing to add; keep going
+        if (d.color !== 'green') { render('Peatatud: see aadress vajab sind.'); break; }
+        apply(S.current.rec, d);
+        S.current.applied = true;
+        setProgress(S.current.rec.adr_id, 'added');
+        render();
+        await sleep(CFG.autoPause);
+      }
+    } catch (e) {
+      render(`Peatatud vea tõttu: ${e.message || e}`);
+    } finally {
+      S.running = false;
+    }
+  }
+
+  // ------------------------------------------------------------------ data
+
+  function dataUrl(path) {
+    const base = (S.settings.dataUrl || '').replace(/\/?$/, '/');
+    return base + path;
+  }
+
+  /** WME's content-security policy blocks page requests to GitHub, so data comes
+   *  through Tampermonkey's own request function. */
+  function fetchJson(path) {
+    const url = dataUrl(path);
+    if (typeof GM_xmlhttpRequest === 'undefined') {
+      return fetch(url, { cache: 'no-cache' }).then(r => { if (!r.ok) throw new Error(`${r.status} ${path}`); return r.json(); });
+    }
+    return new Promise((resolve, reject) => {
+      GM_xmlhttpRequest({
+        method: 'GET', url, headers: { 'Cache-Control': 'no-cache' }, timeout: 60000,
+        onload: r => {
+          if (r.status < 200 || r.status >= 300) { reject(new Error(`${r.status} ${path}`)); return; }
+          try { resolve(JSON.parse(r.responseText)); } catch (e) { reject(e); }
+        },
+        onerror: () => reject(new Error(`võrguviga: ${path}`)),
+        ontimeout: () => reject(new Error(`aegus: ${path}`)),
+      });
+    });
+  }
+
+  async function loadIndex() {
+    if (!S.settings.dataUrl) { render('Lisa seadetes andmete aadress.'); return; }
+    try {
+      S.index = await fetchJson('index.json');
+      render(`Andmed: väljavõte ${S.index.extract_date}, ${S.index.total} aadressi.`);
+    } catch (e) {
+      render(`Andmeid ei saanud: ${e.message}`);
+    }
+  }
+
+  async function loadSettlement(county, municipality, settlement) {
+    const entry = S.index.counties[county][municipality];
+    render('Laadin…');
+    const recs = await fetchJson(entry.file);
+    const chosen = recs.filter(r => (r.settlement || '') === settlement);
+    const unconfirmed = loadProgress(county, municipality);
+    S.queue = orderQueue(chosen);
+    S.pos = -1;
+    S.current = null;
+    save('last', { county, municipality, settlement });
+    const left = S.queue.filter(pending).length;
+    render(`${settlement}: ${S.queue.length} aadressi, ${left} tegemata`
+      + (left < S.queue.length ? ' – jätkad sealt, kus pooleli jäi' : '')
+      + (unconfirmed ? `; ${unconfirmed} salvestamata lisamist kontrollitakse uuesti` : '') + '.');
+  }
+
+  // ------------------------------------------------------------------ sidebar
+
+  let pane = null;
+  let message = '';
+
+  const esc = s => String(s == null ? '' : s).replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
+
+  function render(msg) {
+    if (msg !== undefined) message = msg;
+    if (!pane) return;
+    const last = load('last', {});
+    const counties = S.index ? Object.keys(S.index.counties) : [];
+    const munis = S.index && last.county && S.index.counties[last.county] ? Object.keys(S.index.counties[last.county]) : [];
+    const setts = S.index && last.county && last.municipality && S.index.counties[last.county] && S.index.counties[last.county][last.municipality]
+      ? Object.keys(S.index.counties[last.county][last.municipality].settlements) : [];
+    const opt = (list, sel) => '<option value=""></option>' + list.map(v => `<option${v === sel ? ' selected' : ''}>${esc(v)}</option>`).join('');
+
+    const done = S.queue.filter(r => !pending(r)).length;
+    const added = S.queue.filter(r => S.progress[r.adr_id] === 'added').length;
+    const cur = S.current;
+    const d = cur && cur.decision;
+    let unsaved = 0;
+    try { unsaved = sdk.Editing.getUnsavedChangesCount(); } catch (e) { /* ignore */ }
+    const mode = S.settings.mode;
+    const missing = Object.entries(S.missing).filter(([, ids]) => ids.some(id => S.progress[id] !== 'done'));
+
+    pane.innerHTML = `
+      <div class="eea">
+        <h4>EE aadressid</h4>
+        <div class="eea-row">
+          <label>Maakond <select data-k="county">${opt(counties, last.county)}</select></label>
+          <label>Omavalitsus <select data-k="municipality">${opt(munis, last.municipality)}</select></label>
+          <label>Asula <select data-k="settlement">${opt(setts, last.settlement)}</select></label>
+          <button data-a="load">Laadi</button>
+        </div>
+        <div class="eea-meta">${S.queue.length ? `${done} / ${S.queue.length} tehtud` : ''}${added ? ` (${added} salvestamata)` : ''}
+          ${unsaved ? ` · salvestamata ${unsaved}${unsaved >= CFG.saveEvery ? ' – <b>salvesta!</b>' : ''}` : ''}</div>
+        <div class="eea-modes">
+          <label><input type="radio" name="eea-mode" value="off"${mode === 'off' ? ' checked' : ''}> Käsitsi</label>
+          <label><input type="radio" name="eea-mode" value="view"${mode === 'view' ? ' checked' : ''}> Rohelised vaates</label>
+          <label><input type="radio" name="eea-mode" value="auto"${mode === 'auto' ? ' checked' : ''}> Automaatne</label>
+        </div>
+        <div class="eea-card" style="border-color:${d ? COLORS[d.color] || COLORS.grey : COLORS.grey}">
+          ${cur ? `<div class="eea-addr">${esc(cur.rec.short)}</div>
+                   <div class="eea-sub">${esc(cur.rec.settlement || '')} · ${cur.rec.kind === 'street' ? 'tänavaaadress' : 'kohanimi'}${cur.rec.pending ? ' · ootel' : ''}</div>
+                   <div class="eea-dec">${d ? esc(d.text) : '…'}</div>` : '<div class="eea-sub">Vali asula ja vajuta Edasi.</div>'}
+        </div>
+        <div class="eea-buttons">
+          ${mode === 'off' ? '<button data-a="back">Tagasi</button><button data-a="skip">Jäta vahele</button><button data-a="go" class="eea-primary">Edasi</button>' : ''}
+          ${mode === 'view' ? '<button data-a="accept" class="eea-primary">Lisa rohelised vaates</button><button data-a="area">Järgmine ala</button><button data-a="go">Edasi</button>' : ''}
+          ${mode === 'auto' ? (S.running ? '<button data-a="stop">Peata (Esc)</button>' : '<button data-a="auto" class="eea-primary">Käivita</button><button data-a="go">Edasi</button>') : ''}
+        </div>
+        <div class="eea-msg">${esc(message)}</div>
+        <details${missing.length ? ' open' : ''}><summary>Puuduvad tänavad (${missing.length})</summary>
+          ${missing.map(([k, ids]) => `<div class="eea-item" data-street="${esc(k)}">${esc(k.replace('|', ': '))} – ${ids.length}</div>`).join('') || '<div class="eea-sub">Pole.</div>'}
+          ${missing.length ? '<button data-a="recheck">Kontrolli uuesti</button>' : ''}
+        </details>
+        <details><summary>Nimede erinevused (${S.mismatches.length})</summary>
+          ${S.mismatches.slice(-30).reverse().map(m => `<div class="eea-item">${esc(m.ads)} ↔ ${esc(m.waze.join(', ') || '–')}</div>`).join('')}
+          ${S.mismatches.length ? '<button data-a="copy">Kopeeri kõik</button><button data-a="clearlog">Tühjenda</button>' : ''}
+        </details>
+        <details><summary>Seaded</summary>
+          <label>Andmete aadress<input data-k="dataUrl" type="text" value="${esc(S.settings.dataUrl)}"
+            placeholder="https://raw.githubusercontent.com/kasutaja/repo/main/data/"></label>
+          <button data-a="saveSettings">Salvesta</button>
+          <button data-a="resetSettlement">Lähtesta selle asula edenemine</button>
+        </details>
+      </div>`;
+  }
+
+  async function onClick(ev) {
+    const a = ev.target.closest('[data-a]');
+    const street = ev.target.closest('[data-street]');
+    if (street) {
+      const ids = S.missing[street.dataset.street] || [];
+      const i = S.queue.findIndex(r => ids.includes(r.adr_id));
+      if (i >= 0) show(i);
+      return;
+    }
+    if (!a) return;
+    const act = a.dataset.a;
+    const val = k => (pane.querySelector(`[data-k="${k}"]`) || {}).value || '';
+    if (act === 'load') {
+      if (!val('settlement')) return;
+      await loadSettlement(val('county'), val('municipality'), val('settlement'));
+    } else if (act === 'go') go();
+    else if (act === 'skip') skip();
+    else if (act === 'back') back();
+    else if (act === 'accept') acceptGreenInView();
+    else if (act === 'area') nextArea();
+    else if (act === 'auto') runAuto();
+    else if (act === 'stop') { S.stop = true; }
+    else if (act === 'recheck') {
+      // Held addresses go back into the queue; they are checked again when reached.
+      S.missing = {};
+      save('missing', S.missing);
+      render('Puuduvate tänavate aadressid kontrollitakse uuesti.');
+    } else if (act === 'copy') {
+      const text = S.mismatches.map(m => `${m.address}\t${m.ads}\t${m.waze.join(', ')}`).join('\n');
+      navigator.clipboard.writeText(text).then(() => render('Kopeeritud.'));
+    } else if (act === 'clearlog') {
+      S.mismatches = [];
+      save('mismatches', S.mismatches);
+      render();
+    } else if (act === 'saveSettings') {
+      S.settings.dataUrl = val('dataUrl').trim();
+      save('settings', S.settings);
+      await loadIndex();
+    } else if (act === 'resetSettlement') {
+      for (const r of S.queue) delete S.progress[r.adr_id];
+      if (S.progressKey) save(S.progressKey, S.progress);
+      render('Asula edenemine lähtestatud.');
+    }
+  }
+
+  function onChange(ev) {
+    const k = ev.target.dataset.k;
+    if (ev.target.name === 'eea-mode') {
+      S.settings.mode = ev.target.value;
+      S.stop = true;
+      save('settings', S.settings);
+      render();
+      return;
+    }
+    if (k === 'county' || k === 'municipality' || k === 'settlement') {
+      const last = load('last', {});
+      last[k] = ev.target.value;
+      if (k === 'county') { last.municipality = ''; last.settlement = ''; }
+      if (k === 'municipality') last.settlement = '';
+      save('last', last);
+      render();
+    }
+  }
+
+  const CSS = `
+    .eea { font-size: 13px; }
+    .eea h4 { margin: 4px 0 8px; }
+    .eea label { display: block; margin: 4px 0; }
+    .eea select, .eea input[type=text] { width: 100%; box-sizing: border-box; }
+    .eea-row button { margin-top: 4px; }
+    .eea-meta, .eea-sub { color: #777; font-size: 12px; margin: 4px 0; }
+    .eea-modes label { display: inline-block; margin-right: 10px; }
+    .eea-card { border: 2px solid #888; border-radius: 6px; padding: 8px; margin: 8px 0; }
+    .eea-addr { font-weight: 600; font-size: 14px; }
+    .eea-dec { margin-top: 4px; }
+    .eea-buttons button { margin: 2px 4px 2px 0; }
+    .eea-primary { font-weight: 600; }
+    .eea-msg { min-height: 1.2em; margin: 6px 0; }
+    .eea details { margin-top: 8px; }
+    .eea-item { padding: 2px 0; cursor: default; }
+    .eea-item[data-street] { cursor: pointer; text-decoration: underline dotted; }
+  `;
+
+  // ------------------------------------------------------------------ start
+
+  function shortcut(id, description, keys, callback) {
+    try {
+      sdk.Shortcuts.createShortcut({ shortcutId: `${SCRIPT_ID}-${id}`, description: `${SCRIPT_NAME}: ${description}`, shortcutKeys: keys, callback });
+    } catch (e) {
+      try {
+        sdk.Shortcuts.createShortcut({ shortcutId: `${SCRIPT_ID}-${id}`, description: `${SCRIPT_NAME}: ${description}`, shortcutKeys: null, callback });
+      } catch (e2) { console.warn(SCRIPT_NAME, 'shortcut', id, e2); }
+    }
+  }
+
+  async function init() {
+    const tab = await sdk.Sidebar.registerScriptTab();
+    tab.tabLabel.textContent = 'Aadressid';
+    pane = tab.tabPane;
+    const style = document.createElement('style');
+    style.textContent = CSS;
+    document.head.appendChild(style);
+    pane.addEventListener('click', onClick);
+    pane.addEventListener('change', onChange);
+
+    initLayer();
+    shortcut('go', 'edasi', 'A+g', () => go());
+    shortcut('skip', 'jäta vahele', 'A+x', () => skip());
+    shortcut('back', 'tagasi', 'A+b', () => back());
+    shortcut('accept', 'lisa rohelised vaates', 'A+v', () => acceptGreenInView());
+    shortcut('area', 'järgmine ala', 'A+n', () => nextArea());
+    document.addEventListener('keydown', e => { if (e.key === 'Escape' && S.running) S.stop = true; });
+    sdk.Events.on({ eventName: 'wme-save-finished', eventHandler: onSaved });
+
+    render();
+    await loadIndex();
+    // Pick up where you left off.
+    const last = load('last', {});
+    if (S.index && last.county && last.municipality && last.settlement
+        && S.index.counties[last.county] && S.index.counties[last.county][last.municipality]) {
+      try { await loadSettlement(last.county, last.municipality, last.settlement); }
+      catch (e) { render(`Viimast asulat ei saanud laadida: ${e.message}`); }
+    }
+  }
+
+  function boot() {
+    if (!pageWindow.getWmeSdk) return;
+    sdk = pageWindow.getWmeSdk({ scriptId: SCRIPT_ID, scriptName: SCRIPT_NAME });
+    sdk.Events.once({ eventName: 'wme-ready' }).then(init).catch(e => console.error(SCRIPT_NAME, e));
+  }
+
+  if (pageWindow.SDK_INITIALIZED) pageWindow.SDK_INITIALIZED.then(boot);
+  else if (typeof document !== 'undefined') document.addEventListener('wme-initialized', boot, { once: true });
+
+  // For tests outside WME.
+  if (typeof module !== 'undefined') {
+    module.exports = { normStreet, normCity, normCounty, wantedCity, nearestOnLine, orderQueue, houseKey, evaluate,
+      loadProgress, onSaved, setProgress, _setSdk: s => { sdk = s; }, _state: S };
+  }
+})();
