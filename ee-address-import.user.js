@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         EE aadressid
 // @namespace    ee-waze-aadressid
-// @version      0.3.2
+// @version      0.4.0
 // @description  Eesti hooneaadresside lisamine WME-sse: majanumbrid, RPP-d ja kohad
 // @match        https://www.waze.com/*editor*
 // @match        https://beta.waze.com/*editor*
@@ -53,7 +53,9 @@
   // Road types that can carry an address's street name.
   const STREET_ROAD_TYPES = new Set([1, 2, 3, 4, 6, 7, 8, 17, 20, 22]);
 
-  const COLORS = { green: '#2e9e44', yellow: '#e0a100', red: '#d03838', held: '#7a5cc7', grey: '#888' };
+  // WME's own palette (safe, cautious, alarming); purple for "street missing".
+  const COLORS = { green: '#1bab50', yellow: '#e37400', red: '#e42828', held: '#7a5cc7', grey: '#90959c' };
+  const STATUS_ICON = { green: 'checkmark', yellow: 'alert-warning', red: 'alert-danger', held: 'road', grey: 'info' };
 
   // ------------------------------------------------------------------ helpers
 
@@ -879,6 +881,19 @@
 
   const esc = s => String(s == null ? '' : s).replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
 
+  // WME's own components (wz-*) and icon font (w-icon), so the tab looks like the rest of WME
+  // and follows its light and dark themes. Every button keeps its text, in case an icon is
+  // renamed in a later WME.
+  const icon = name => `<i class="w-icon w-icon-${name}"></i>`;
+  const btn = (action, label, iconName, color = 'secondary') =>
+    `<wz-button data-a="${action}" color="${color}" size="sm">${icon(iconName)} ${label}</wz-button>`;
+
+  function primaryButton(cur, color) {
+    const label = primaryLabel(cur);
+    const iconName = { 'Lisa': 'checkmark', 'Nihuta': 'location-update-fill', 'Paranda tänav': 'map-edit' }[label] || 'chevron-right';
+    return btn('go', label, iconName, color);
+  }
+
   function render(msg) {
     if (msg !== undefined) message = msg;
     if (!pane) return;
@@ -887,7 +902,9 @@
     const munis = S.index && last.county && S.index.counties[last.county] ? Object.keys(S.index.counties[last.county]) : [];
     const setts = S.index && last.county && last.municipality && S.index.counties[last.county] && S.index.counties[last.county][last.municipality]
       ? Object.keys(S.index.counties[last.county][last.municipality].settlements) : [];
-    const opt = (list, sel) => '<option value=""></option>' + list.map(v => `<option${v === sel ? ' selected' : ''}>${esc(v)}</option>`).join('');
+    const select = (k, label, list, sel) =>
+      `<wz-select data-k="${k}" label="${label}" placeholder="Vali…" value="${esc(sel || '')}">`
+      + list.map(v => `<wz-option value="${esc(v)}">${esc(v)}</wz-option>`).join('') + '</wz-select>';
 
     const done = S.queue.filter(r => !pending(r)).length;
     const added = S.queue.filter(r => S.progress[r.adr_id] === 'added').length;
@@ -897,54 +914,61 @@
     try { unsaved = sdk.Editing.getUnsavedChangesCount(); } catch (e) { /* ignore */ }
     const mode = S.settings.mode;
     const missing = Object.entries(S.missing).filter(([, ids]) => ids.some(id => S.progress[id] !== 'done'));
+    const color = d ? d.color : 'grey';
+    const radio = (value, label) => `<wz-radio-button name="eea-mode" value="${value}"${mode === value ? ' checked' : ''}>${label}</wz-radio-button>`;
+
+    let buttons;
+    if (S.running) {
+      buttons = btn('stop', 'Peata (Esc)', 'audio-stop-fill', 'primary');
+    } else {
+      const top = mode === 'view' ? btn('accept', 'Lisa rohelised vaates', 'checkmark-double', 'primary') + btn('area', 'Järgmine ala', 'chevron-double-right')
+        : mode === 'auto' ? btn('auto', cur ? 'Jätka' : 'Käivita', 'audio-play-fill', 'primary') : '';
+      buttons = (top ? `<div class="eea-btnrow">${top}</div>` : '')
+        + '<div class="eea-btnrow">'
+        + (mode === 'off' ? btn('back', 'Tagasi', 'chevron-left', 'text') : '')
+        + btn('skip', 'Jäta vahele', 'chevron-double-right', 'text')
+        + (cur ? btn('exists', 'On olemas', 'location-check-fill', 'text') : '')
+        + primaryButton(cur, mode === 'off' ? 'primary' : 'secondary')
+        + '</div>';
+    }
 
     pane.innerHTML = `
       <div class="eea">
-        <h4>EE aadressid</h4>
-        <div class="eea-row">
-          <label>Maakond <select data-k="county">${opt(counties, last.county)}</select></label>
-          <label>Omavalitsus <select data-k="municipality">${opt(munis, last.municipality)}</select></label>
-          <label>Asula <select data-k="settlement">${opt(setts, last.settlement)}</select></label>
-          <button data-a="load">Laadi</button>
+        <div class="eea-title">${icon('home')} EE aadressid</div>
+        <div class="eea-area">
+          ${select('county', 'Maakond', counties, last.county)}
+          ${select('municipality', 'Omavalitsus', munis, last.municipality)}
+          ${select('settlement', 'Asula', setts, last.settlement)}
+          ${btn('load', 'Laadi', 'refresh')}
         </div>
-        <div class="eea-meta">${S.queue.length ? `${done} / ${S.queue.length} tehtud` : ''}${added ? ` (${added} salvestamata)` : ''}
-          ${unsaved ? ` · salvestamata ${unsaved}${unsaved >= CFG.saveEvery ? ' – <b>salvesta!</b>' : ''}` : ''}</div>
-        <div class="eea-modes">
-          <label><input type="radio" name="eea-mode" value="off"${mode === 'off' ? ' checked' : ''}> Käsitsi</label>
-          <label><input type="radio" name="eea-mode" value="view"${mode === 'view' ? ' checked' : ''}> Rohelised vaates</label>
-          <label><input type="radio" name="eea-mode" value="auto"${mode === 'auto' ? ' checked' : ''}> Automaatne</label>
+        <div class="eea-meta">
+          ${S.queue.length ? `<span>${done} / ${S.queue.length} tehtud${added ? ` · ${added} salvestamata` : ''}</span>` : ''}
+          ${unsaved ? `<span class="${unsaved >= CFG.saveEvery ? 'eea-warn' : ''}">${icon(unsaved >= CFG.saveEvery ? 'alert-warning' : 'map-edit')} muudatusi ${unsaved}${unsaved >= CFG.saveEvery ? ' – salvesta!' : ''}</span>` : ''}
         </div>
-        <div class="eea-card" style="border-color:${d ? COLORS[d.color] || COLORS.grey : COLORS.grey}">
-          ${cur ? `<div class="eea-addr">${esc(cur.rec.short)}</div>
+        <wz-radio-group class="eea-modes" layout="vertical">${radio('off', 'Käsitsi')}${radio('view', 'Rohelised vaates')}${radio('auto', 'Automaatne')}</wz-radio-group>
+        <div class="eea-card eea-${color}">
+          ${cur ? `<div class="eea-addr">${icon(STATUS_ICON[color] || 'info')} ${esc(cur.rec.short)}</div>
                    <div class="eea-sub">${esc(cur.rec.settlement || '')} · ${cur.rec.kind === 'street' ? 'tänavaaadress' : 'kohanimi'}${cur.rec.pending ? ' · ootel' : ''}</div>
-                   <div class="eea-dec">${d ? esc(d.text) : '…'}</div>` : '<div class="eea-sub">Vali asula ja vajuta Edasi.</div>'}
+                   <div class="eea-dec">${d ? esc(d.text) : 'Kontrollin…'}</div>`
+                : '<div class="eea-sub">Vali asula, vajuta Laadi ja siis Järgmine.</div>'}
         </div>
-        <div class="eea-buttons">
-          ${S.running ? '<button data-a="stop" class="eea-primary">Peata (Esc)</button>' : `
-            ${mode === 'view' ? '<button data-a="accept" class="eea-primary">Lisa rohelised vaates</button><button data-a="area">Järgmine ala</button><br>' : ''}
-            ${mode === 'auto' ? `<button data-a="auto" class="eea-primary">${cur ? 'Jätka' : 'Käivita'}</button><br>` : ''}
-            ${mode === 'off' ? '<button data-a="back">Tagasi</button>' : ''}
-            <button data-a="skip">Jäta vahele</button>
-            ${cur ? '<button data-a="exists">On olemas</button>' : ''}
-            <button data-a="go"${mode === 'off' ? ' class="eea-primary"' : ''}>${primaryLabel(cur)}</button>`}
-        </div>
+        <div class="eea-buttons">${buttons}</div>
         <div class="eea-msg">${esc(message)}</div>
-        <details${missing.length ? ' open' : ''}><summary>Puuduvad tänavad (${missing.length})</summary>
-          ${missing.map(([k, ids]) => `<div class="eea-item" data-street="${esc(k)}">${esc(k.replace('|', ': '))} – ${ids.length}</div>`).join('') || '<div class="eea-sub">Pole.</div>'}
-          ${missing.length ? '<button data-a="recheck">Kontrolli uuesti</button>' : ''}
+        <details${missing.length ? ' open' : ''}><summary>${icon('road')} Puuduvad tänavad (${missing.length})</summary>
+          ${missing.map(([k, ids]) => `<div class="eea-item eea-link" data-street="${esc(k)}">${icon('location')} ${esc(k.replace('|', ': '))} – ${ids.length}</div>`).join('') || '<div class="eea-sub">Pole.</div>'}
+          ${missing.length ? `<div class="eea-btnrow">${btn('recheck', 'Kontrolli uuesti', 'recheck')}</div>` : ''}
         </details>
-        <details><summary>Nimede erinevused (${S.mismatches.length})</summary>
+        <details><summary>${icon('info')} Nimede erinevused (${S.mismatches.length})</summary>
           ${S.mismatches.slice(-30).reverse().map(m => `<div class="eea-item">${esc(m.ads)} ↔ ${esc(m.waze.join(', ') || '–')}</div>`).join('')}
-          ${S.mismatches.length ? '<button data-a="copy">Kopeeri kõik</button><button data-a="clearlog">Tühjenda</button>' : ''}
+          ${S.mismatches.length ? `<div class="eea-btnrow">${btn('copy', 'Kopeeri kõik', 'copy')}${btn('clearlog', 'Tühjenda', 'trash', 'text')}</div>` : ''}
         </details>
-        <details><summary>Seaded</summary>
-          <label>Andmete aadress<input data-k="dataUrl" type="text" value="${esc(S.settings.dataUrl)}"
-            placeholder="https://raw.githubusercontent.com/kasutaja/repo/main/data/"></label>
-          <label>Uue majanumbri ja koha nihe idasse (m)<input data-k="offsetEast" type="number" step="0.5" value="${esc(S.settings.offsetEast)}"></label>
-          <label>…ja põhja (m)<input data-k="offsetNorth" type="number" step="0.5" value="${esc(S.settings.offsetNorth)}"></label>
-          <label><input data-k="offerMoves" type="checkbox"${S.settings.offerMoves ? ' checked' : ''}> Paku olemasolevate RPP-de ja kohtade nihutamist (alati kinnitusega)</label>
-          <button data-a="saveSettings">Salvesta</button>
-          <button data-a="resetSettlement">Lähtesta selle asula edenemine</button>
+        <details><summary>${icon('settings')} Seaded</summary>
+          <wz-text-input data-k="dataUrl" label="Andmete aadress" value="${esc(S.settings.dataUrl)}"
+            placeholder="https://raw.githubusercontent.com/kasutaja/repo/main/data/"></wz-text-input>
+          <wz-text-input data-k="offsetEast" type="number" step="0.5" label="Uue majanumbri ja koha nihe idasse (m)" value="${esc(S.settings.offsetEast)}"></wz-text-input>
+          <wz-text-input data-k="offsetNorth" type="number" step="0.5" label="…ja põhja (m)" value="${esc(S.settings.offsetNorth)}"></wz-text-input>
+          <wz-toggle-switch data-k="offerMoves"${S.settings.offerMoves ? ' checked' : ''}>Paku olemasolevate RPP-de ja kohtade nihutamist (alati kinnitusega)</wz-toggle-switch>
+          <div class="eea-btnrow">${btn('saveSettings', 'Salvesta', 'checkmark', 'primary')}${btn('resetSettlement', 'Lähtesta selle asula edenemine', 'undo', 'text')}</div>
         </details>
       </div>`;
   }
@@ -1008,8 +1032,9 @@
   }
 
   function onChange(ev) {
-    const k = ev.target.dataset.k;
-    if (ev.target.name === 'eea-mode') {
+    const k = ev.target.dataset && ev.target.dataset.k;
+    if (ev.target.name === 'eea-mode' || ev.target.getAttribute && ev.target.getAttribute('name') === 'eea-mode') {
+      if (!ev.target.checked) return;            // only the option switched on
       S.settings.mode = ev.target.value;
       S.stop = true;
       save('settings', S.settings);
@@ -1027,22 +1052,36 @@
   }
 
   const CSS = `
-    .eea { font-size: 13px; }
-    .eea h4 { margin: 4px 0 8px; }
-    .eea label { display: block; margin: 4px 0; }
-    .eea select, .eea input[type=text], .eea input[type=number] { width: 100%; box-sizing: border-box; }
-    .eea-row button { margin-top: 4px; }
-    .eea-meta, .eea-sub { color: #777; font-size: 12px; margin: 4px 0; }
-    .eea-modes label { display: inline-block; margin-right: 10px; }
-    .eea-card { border: 2px solid #888; border-radius: 6px; padding: 8px; margin: 8px 0; }
+    .eea { font-size: 13px; color: var(--content_default); display: flex; flex-direction: column; gap: 10px; padding-bottom: 12px; }
+    .eea .w-icon { font-size: 16px; vertical-align: -3px; }
+    .eea-title { font-size: 16px; font-weight: 600; color: var(--content_default); }
+    .eea-area { display: flex; flex-direction: column; gap: 6px; }
+    .eea-area wz-button { align-self: flex-start; }
+    .eea-meta { display: flex; flex-wrap: wrap; gap: 4px 12px; color: var(--content_p2); font-size: 12px; }
+    .eea-warn { color: var(--alarming_variant); font-weight: 600; }
+    .eea-modes { display: block; }
+    .eea-card { background: var(--surface_default); border-radius: 8px; padding: 10px 12px; border-left: 4px solid var(--hairline); }
+    .eea-card.eea-green { border-left-color: var(--safe); }
+    .eea-card.eea-yellow { border-left-color: var(--cautious_variant); }
+    .eea-card.eea-red { border-left-color: var(--alarming); }
+    .eea-card.eea-held { border-left-color: #7a5cc7; }
+    .eea-green .eea-addr .w-icon { color: var(--safe); }
+    .eea-yellow .eea-addr .w-icon { color: var(--cautious_variant); }
+    .eea-red .eea-addr .w-icon { color: var(--alarming); }
+    .eea-held .eea-addr .w-icon { color: #7a5cc7; }
     .eea-addr { font-weight: 600; font-size: 14px; }
-    .eea-dec { margin-top: 4px; }
-    .eea-buttons button { margin: 2px 4px 2px 0; }
-    .eea-primary { font-weight: 600; }
-    .eea-msg { min-height: 1.2em; margin: 6px 0; }
-    .eea details { margin-top: 8px; }
-    .eea-item { padding: 2px 0; cursor: default; }
-    .eea-item[data-street] { cursor: pointer; text-decoration: underline dotted; }
+    .eea-sub { color: var(--content_p3); font-size: 12px; margin-top: 2px; }
+    .eea-dec { margin-top: 6px; color: var(--content_p1); }
+    .eea-buttons, .eea-btnrow { display: flex; flex-wrap: wrap; gap: 6px; }
+    .eea-buttons { flex-direction: column; }
+    .eea-msg { min-height: 1.2em; color: var(--content_p2); font-size: 12px; }
+    .eea details { border-top: 1px solid var(--separator_default); padding-top: 8px; }
+    .eea summary { cursor: pointer; font-weight: 600; color: var(--content_p1); list-style-position: inside; }
+    .eea details > *:not(summary) { margin-top: 6px; }
+    .eea-item { padding: 2px 0; color: var(--content_p1); }
+    .eea-link { cursor: pointer; color: var(--primary_variant); }
+    .eea-link:hover { text-decoration: underline; }
+    .eea wz-text-input, .eea wz-select { display: block; }
   `;
 
   // ------------------------------------------------------------------ start
@@ -1059,7 +1098,7 @@
 
   async function init() {
     const tab = await sdk.Sidebar.registerScriptTab();
-    tab.tabLabel.textContent = 'Aadressid';
+    tab.tabLabel.innerHTML = '<i class="w-icon w-icon-home"></i> Aadressid';
     pane = tab.tabPane;
     const style = document.createElement('style');
     style.textContent = CSS;
