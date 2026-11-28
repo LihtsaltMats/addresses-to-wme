@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         EE aadressid
 // @namespace    ee-waze-aadressid
-// @version      0.6.3
+// @version      0.7.0
 // @description  Eesti hooneaadresside lisamine WME-sse: majanumbrid, RPP-d ja kohad
 // @match        https://www.waze.com/*editor*
 // @match        https://beta.waze.com/*editor*
@@ -671,33 +671,111 @@
         try { sdk.DataModel.Venues.deleteVenue({ venueId }); } catch (e2) { /* already gone */ }
         throw e;
       }
-      if (!opts.auto) {
-        // Added by you: select it, and for a venue open the Google link search.
-        sdk.Editing.setSelection({ selection: { ids: [venueId], objectType: 'venue' } });
-        if (d.action === 'venue') prefillGoogleLink(rec.short);
+      if (!opts.auto && d.action !== 'venue') {
+        sdk.Editing.setSelection({ selection: { ids: [venueId], objectType: 'venue' } });   // added by you: select it
       }
       return venueId;
     }
     return null;
   }
 
-  /** Opens the Google link search of the selected place and types its name. WME's page,
-   *  not the SDK: may stop working after a WME update. */
-  async function prefillGoogleLink(name) {
+  // ------------------------------------------------------------------ Google link
+  //
+  // The SDK can't set a place's Google link, so this works through WME's page: it opens the
+  // "Add linked Google place" search, types the name, and asks WME's own Google library for the
+  // type and position of each suggestion with exactly that name. A suggestion is chosen only when
+  // it is clearly the place: same name, not a bus stop or station, within 300 m, and no other such
+  // suggestion nearly as close. Otherwise the search is left open for you (or, in automatic
+  // modes, the place stays unlinked). WME's page can change, so every step fails quietly.
+
+  const TRANSIT_TYPES = new Set(['transit_station', 'bus_station', 'train_station', 'subway_station', 'light_rail_station']);
+  const LINK_MAX_DIST = 300;     // m
+
+  async function waitFor(fn, ms = 4000, step = 150) {
+    const t0 = Date.now();
+    while (Date.now() - t0 < ms) {
+      try { const v = fn(); if (v) return v; } catch (e) { /* not there yet */ }
+      await sleep(step);
+    }
+    return null;
+  }
+
+  /**
+   * Which suggestion to link. candidates: [{id, types, dist}] for suggestions with exactly the
+   * place's name. Returns {pick, transit, reason}: transit lists the same-named stops nearby, so
+   * the history can mention them.
+   */
+  function chooseGoogleMatch(candidates) {
+    const transit = candidates.filter(c => (c.types || []).some(t => TRANSIT_TYPES.has(t)) && c.dist != null && c.dist <= LINK_MAX_DIST);
+    const fit = candidates.filter(c => !(c.types || []).some(t => TRANSIT_TYPES.has(t)) && c.dist != null && c.dist <= LINK_MAX_DIST)
+      .sort((a, b) => a.dist - b.dist);
+    if (!candidates.length) return { pick: null, transit, reason: 'sama nimega Google kohta ei leitud' };
+    if (!fit.length) return { pick: null, transit, reason: transit.length ? 'leiti ainult bussipeatus' : `sama nimega koht on üle ${LINK_MAX_DIST} m kaugusel` };
+    if (fit.length > 1 && fit[1].dist <= 2 * fit[0].dist + 20) return { pick: null, transit, reason: 'mitu sama nimega kohta lähestikku' };
+    return { pick: fit[0], transit, reason: '' };
+  }
+
+  function googleDetails(placeId) {
+    const g = pageWindow.google && pageWindow.google.maps && pageWindow.google.maps.places;
+    if (!g) return Promise.resolve(null);
+    const svc = new g.PlacesService(document.createElement('div'));
+    return new Promise(resolve => {
+      try {
+        svc.getDetails({ placeId, fields: ['types', 'geometry'] }, (place, status) => resolve(status === 'OK' ? place : null));
+      } catch (e) { resolve(null); }
+    });
+  }
+
+  function linkText(m) {
+    const t = m.transit.map(c => `bussipeatus (${Math.round(c.dist)} m)`);
+    const also = t.length ? `; lähedal ka ${t.join(', ')}` : '';
+    if (m.pick) return `Google link valitud (${Math.round(m.pick.dist)} m)${also}`;
+    return `Google link jäi valimata: ${m.reason}${also}`;
+  }
+
+  /**
+   * Links a place to its Google place when the choice is clear. The place gets selected.
+   * Returns a short text for the history, or null when the search couldn't be used.
+   * With leaveOpen, an unclear search stays open with the name typed in.
+   */
+  async function linkGoogle(venueId, name, p, leaveOpen) {
     try {
-      await sleep(600);
-      const button = document.querySelector('#venue-edit-general .external-providers-control wz-button');
-      if (!button) return;
-      button.click();
-      await sleep(300);
-      const auto = document.querySelector('#venue-edit-general .external-providers-control wz-autocomplete');
-      const input = auto && auto.shadowRoot && auto.shadowRoot.querySelector('#text-input');
-      const field = input && input.shadowRoot && input.shadowRoot.querySelector('input[type="text"]');
-      if (!field) return;
+      sdk.Editing.setSelection({ selection: { ids: [String(venueId)], objectType: 'venue' } });
+      const addButton = await waitFor(() => document.querySelector('.external-providers-control wz-button.external-provider-add-new')
+        || document.querySelector('#venue-edit-general .external-providers-control wz-button'));
+      if (!addButton) return null;
+      addButton.click();
+      const auto = await waitFor(() => document.querySelector('.external-providers-control wz-autocomplete'), 2000);
+      const field = auto && await waitFor(() => auto.shadowRoot.querySelector('#text-input').shadowRoot.querySelector('input'), 2000);
+      if (!field) return null;
+      field.focus();
       field.value = name;
-      field.dispatchEvent(new Event('input', { bubbles: true }));
+      field.dispatchEvent(new Event('input', { bubbles: true, composed: true }));
+      const items = await waitFor(() => {
+        const list = [...auto.shadowRoot.querySelectorAll('wz-menu-item')];
+        return list.length ? list : null;
+      }, 5000);
+      const want = normStreet(name);
+      const same = (items || []).filter(e => normStreet((e.getAttribute('title') || '').split(',')[0]) === want).slice(0, 4);
+      const candidates = [];
+      for (const e of same) {
+        const id = e.getAttribute('item-id');
+        const d = await googleDetails(id);
+        const loc = d && d.geometry && d.geometry.location;
+        candidates.push({ id, el: e, types: (d && d.types) || [], dist: loc ? distance(p, [loc.lng(), loc.lat()]) : null });
+      }
+      const m = chooseGoogleMatch(candidates);
+      if (m.pick) {
+        m.pick.el.click();
+        await sleep(500);
+      } else if (!leaveOpen) {
+        field.value = '';
+        field.dispatchEvent(new Event('input', { bubbles: true, composed: true }));
+      }
+      return linkText(m);
     } catch (e) {
-      console.warn(SCRIPT_NAME, 'Google link prefill failed', e);
+      console.warn(SCRIPT_NAME, 'Google link failed', e);
+      return null;
     }
   }
 
@@ -890,10 +968,10 @@
     const d = cur.decision;
     if (d && !cur.applied && ACTIONS.has(d.action)) {
       try {
-        apply(cur.rec, d);
+        const text = await applyAndLink(cur.rec, d, false);
         cur.applied = true;
         setProgress(cur.rec.adr_id, 'added');
-        logEvent(cur.rec, 'green', d.text);
+        logEvent(cur.rec, 'green', text);
         if (d.action === 'hn') {
           render('Majanumber lisatud.');
           // In auto mode that stops at green, a confirmed green addition continues the run.
@@ -915,6 +993,16 @@
     return show(nextIndex(S.pos));
   }
 
+  /** Adds the proposal; a new venue then gets its Google link where the choice is clear.
+   *  Returns the history text. */
+  async function applyAndLink(rec, d, auto) {
+    const id = apply(rec, d, { auto });
+    if (d.action !== 'venue' || !id) return d.text;
+    const link = await linkGoogle(id, rec.short, [rec.lon, rec.lat], !auto);
+    if (auto) { try { sdk.Editing.clearSelection(); } catch (e) { /* ignore */ } }
+    return link ? `${d.text}; ${link}` : d.text;
+  }
+
   /** "Lisa" on a card with nothing to add: you know better than the script; add the address,
    *  ignoring what blocked it. */
   async function forceAdd() {
@@ -926,10 +1014,10 @@
     cur.decision = fresh;
     drawCurrent(cur.rec, fresh);
     try {
-      apply(cur.rec, fresh);
+      const text = await applyAndLink(cur.rec, fresh, false);
       cur.applied = true;
       setProgress(cur.rec.adr_id, 'added');
-      logEvent(cur.rec, 'green', `lisatud käsitsi: ${fresh.text}`);
+      logEvent(cur.rec, 'green', `lisatud käsitsi: ${text}`);
       render('Lisatud – kontrolli ja vajuta Järgmine.');
     } catch (e) {
       render(`Viga: ${e.message || e}`);
@@ -1014,7 +1102,7 @@
         if (d.status === 'exists') { setProgress(rec.adr_id, 'exists'); logDecision(rec, d); continue; }
         if (d.action === 'held') { holdForStreet(rec); logDecision(rec, d); continue; }
         if (d.color !== 'green') { logEvent(rec, d.color, `jäi sulle: ${d.text}`); continue; }
-        try { apply(rec, d, { auto: true }); setProgress(rec.adr_id, 'added'); logEvent(rec, 'green', d.text); added++; }
+        try { const text = await applyAndLink(rec, d, true); setProgress(rec.adr_id, 'added'); logEvent(rec, 'green', text); added++; }
         catch (e) { logEvent(rec, 'red', `viga: ${e.message || e}`); console.warn(SCRIPT_NAME, e); }
       }
     } finally {
@@ -1054,10 +1142,10 @@
         if (d.action === 'none' || d.action === 'held') { logDecision(S.current.rec, d); continue; }   // nothing to add
         if (d.color !== 'green') { logEvent(S.current.rec, d.color, `peatus: ${d.text}`); render('Peatatud: see aadress vajab sind.'); break; }
         if (S.settings.autoStopGreen) { render('Peatatud: vaata üle ja vajuta Lisa – töö jätkub ise.'); break; }
-        apply(S.current.rec, d, { auto: true });
+        const text = await applyAndLink(S.current.rec, d, true);
         S.current.applied = true;
         setProgress(S.current.rec.adr_id, 'added');
-        logEvent(S.current.rec, 'green', d.text);
+        logEvent(S.current.rec, 'green', text);
         render();
         await sleep(CFG.autoPause);
       }
@@ -1426,7 +1514,7 @@
 
   // For tests outside WME.
   if (typeof module !== 'undefined') {
-    module.exports = { logEvent, logDecision, refreshCurrent, dataQuiet, _dataArrived: () => noteDataArrival(null), apply, placeSpot, entryPoint, normStreet, normCity, normCounty, wantedCity, nearestOnLine, orderQueue, houseKey, evaluate,
+    module.exports = { chooseGoogleMatch, linkText, logEvent, logDecision, refreshCurrent, dataQuiet, _dataArrived: () => noteDataArrival(null), apply, placeSpot, entryPoint, normStreet, normCity, normCounty, wantedCity, nearestOnLine, orderQueue, houseKey, evaluate,
       loadProgress, onSaved, setProgress, _setSdk: s => { sdk = s; }, _state: S };
   }
 })();
