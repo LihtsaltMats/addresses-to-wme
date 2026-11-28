@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         EE aadressid
 // @namespace    ee-waze-aadressid
-// @version      0.4.6
+// @version      0.4.7
 // @description  Eesti hooneaadresside lisamine WME-sse: majanumbrid, RPP-d ja kohad
 // @match        https://www.waze.com/*editor*
 // @match        https://beta.waze.com/*editor*
@@ -508,6 +508,8 @@
       const streetName = anywhere.names[0];        // the road's main name, also when ADS matched an alternative
       return {
         color: 'yellow', action: 'rpp', city: city.name, cityObj: city.city, streetName, entry: entryPoint(nearest.near, p), target: nearest.near.point,
+        // You can choose a house number on the address's own street instead.
+        hnAlt: { segmentId: anywhere.seg.id, street: streetName, dist: Math.round(anywhere.near.dist) },
         text: `RPP: lähim tee on ${nearest.names[0] || 'nimetu'} (${Math.round(nearest.near.dist)} m), mitte ${rec.street}`
           + (city.note ? `; ${city.note}` : ''),
       };
@@ -562,8 +564,12 @@
     });
   }
 
-  function apply(rec, d) {
+  function apply(rec, d, opts = {}) {
     const p = [rec.lon, rec.lat];
+    if (opts.asHouseNumber && d.hnAlt) {
+      sdk.DataModel.HouseNumbers.addHouseNumber({ number: rec.house, point: pointGeom(placeSpot(p)), segmentId: d.hnAlt.segmentId });
+      return null;
+    }
     if (d.action === 'fixStreet') {
       const venueId = d.existing.id;
       sdk.DataModel.Venues.updateAddress({
@@ -784,6 +790,24 @@
     return show(nextIndex(S.pos));
   }
 
+  /** Instead of the proposed RPP: a house number on the address's own street. */
+  async function addAsHouseNumber() {
+    const cur = S.current;
+    const d = cur && cur.decision;
+    if (!d || cur.applied || !d.hnAlt) return null;
+    try {
+      apply(cur.rec, d, { asHouseNumber: true });
+      cur.applied = true;
+      setProgress(cur.rec.adr_id, 'added');
+      render(`Majanumber lisatud tänavale ${d.hnAlt.street}.`);
+      if (S.settings.mode === 'auto') return runAuto();
+      return show(nextIndex(S.pos));
+    } catch (e) {
+      render(`Viga: ${e.message || e}`);
+      return null;
+    }
+  }
+
   /** Back to the current address after scrolling away; nothing is checked again. */
   function jumpToCurrent() {
     const cur = S.current;
@@ -988,6 +1012,7 @@
         + (mode === 'off' ? btn('back', 'Tagasi', 'chevron-left', 'text') : '')
         + btn('skip', 'Jäta vahele', 'chevron-double-right', 'text')
         + (cur ? btn('exists', 'On olemas', 'location-check-fill', 'text') : '')
+        + (d && !cur.applied && d.hnAlt ? btn('asHn', `Majanumbriks (${esc(d.hnAlt.street)})`, 'home') : '')
         + primaryButton(cur, mode === 'off' ? 'primary' : 'secondary')
         + '</div>';
     }
@@ -1062,6 +1087,7 @@
     else if (act === 'skip') skip();
     else if (act === 'exists') markExists();
     else if (act === 'jump') jumpToCurrent();
+    else if (act === 'asHn') addAsHouseNumber();
     else if (act === 'back') back();
     else if (act === 'accept') acceptGreenInView();
     else if (act === 'area') nextArea();
@@ -1177,6 +1203,7 @@
     shortcut('go', 'lisa / järgmine', 'A+g', () => go());
     shortcut('exists', 'on olemas', 'A+e', () => markExists());
     shortcut('jump', 'näita aadressi kaardil', 'A+j', () => jumpToCurrent());
+    shortcut('asHn', 'lisa RPP asemel majanumbrina', 'A+h', () => addAsHouseNumber());
     shortcut('skip', 'jäta vahele', 'A+x', () => skip());
     shortcut('back', 'tagasi', 'A+b', () => back());
     shortcut('accept', 'lisa rohelised vaates', 'A+v', () => acceptGreenInView());
