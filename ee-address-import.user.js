@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         EE aadressid
 // @namespace    ee-waze-aadressid
-// @version      0.7.0
+// @version      0.7.4
 // @description  Eesti hooneaadresside lisamine WME-sse: majanumbrid, RPP-d ja kohad
 // @match        https://www.waze.com/*editor*
 // @match        https://beta.waze.com/*editor*
@@ -38,8 +38,9 @@
     nudgeMax: 30,           // m: ...but only if it is closer than this
     navKeep: 3,             // m: an existing arrival point this close to the proposed one is kept
     sameRoadSlack: 5,       // m: own street counts as nearest if within this of the nearest road
-    farHouseNumber: 150,    // m: a house number this far from its street needs a look (yellow)
-    venueAutoMax: 150,      // m: a place-name venue is added automatically (green) when a road is this close
+    hnMaxDist: 50,          // m: further from its street, an address becomes an RPP (probably needs a driveway)
+    venueAutoMax: 50,       // m: a place-name venue is added automatically (green) when a road is this close;
+                            //    further away it probably needs a road (driveway) drawn first
     viewRadius: 250,        // m: "in view" for accept-in-view and auto mode
     entryOffset: 5,         // m: RPP/venue arrival point this far off the road, towards the place
                             //    (never more than halfway), so moving the road doesn't move it
@@ -422,7 +423,10 @@
       const c = geomPoint(v.geometry);
       if (!c) continue;
       const dist = distance(p, c);
-      if (dist > CFG.venueRadius) continue;
+      if (dist > Math.max(CFG.venueRadius, CFG.partRadius)) continue;
+      // For a street address only an RPP counts as the address: a shop or other business with
+      // the same address (Coop Kõpu kauplus at Tipu 4) is not the address itself.
+      if (rec.kind === 'street' && !v.isResidential) continue;
       // Point places (RPPs and venues) are moved onto the number, so editors can see where the
       // address is, also when a venue later becomes a house with a number. Area places stay.
       const hit = (exact, text) => ({ exact, text, kind: 'venue', id: v.id, dist, coords: c,
@@ -431,7 +435,7 @@
       try { a = sdk.DataModel.Venues.getAddress({ venueId: v.id }); } catch (e) { /* ignore */ }
       const street = a && a.street && a.street.name ? normStreet(a.street.name) : '';
       if (rec.kind === 'place') {
-        if (isNature(v)) continue;
+        if (dist > CFG.venueRadius || isNature(v)) continue;
         if (normStreet(v.name) === normStreet(rec.short)) return hit(true, `koht „${v.name}” on juba olemas`);
         // The old import script sometimes stored a place name as the street of an RPP.
         if (street && (street === normStreet(rec.short) || street === normStreet(rec.place))) {
@@ -442,7 +446,7 @@
         covered = { exact: true, covered: true, kind: 'venue', id: v.id, dist, canMove: false,
           text: `kuulub aadressi ${rec.street} ${base} alla (${rec.street} ${a.houseNumber} on olemas) – eraldi pole vaja` };
       }
-      if (rec.kind === 'street' && a && normNum(a.houseNumber) === normNum(rec.house)) {
+      if (rec.kind === 'street' && dist <= CFG.venueRadius && a && normNum(a.houseNumber) === normNum(rec.house)) {
         if (onStreet(street)) return hit(true, `koht aadressiga ${rec.short} on juba olemas`);
         if (dist <= CFG.sameNumberRadius && !loose) {
           loose = hit(false, `numbriga ${rec.house} koht on juba ${Math.round(dist)} m kaugusel`
@@ -533,17 +537,41 @@
           };
         }
       }
+      if (found && found.exact && found.kind === 'hn' && !found.covered) {
+        // An existing house number: would this address get one today? If another road is
+        // nearer than its own street, it should be an RPP instead.
+        const would = await evaluate(rec, { force: true });
+        if (would.action === 'rpp') {
+          return {
+            ...would, color: 'yellow', action: 'hnToRpp', existing: found, hnAlt: null,
+            target: found.coords || would.target,
+            text: `majanumber ${rec.house} on tänaval, kuid ${would.text.replace(/^RPP: /, '')} – muuda RPP-ks`,
+          };
+        }
+      }
       if (found) return existingDecision(found, rec, p, nearest);
 
       const ownNearest = own[0] || null;
       if (ownNearest && (!nearest || ownNearest.near.dist <= nearest.near.dist + CFG.sameRoadSlack)) {
-        const far = ownNearest.near.dist > CFG.farHouseNumber;
+        const ownDist = Math.round(ownNearest.near.dist);
+        if (ownNearest.near.dist > CFG.hnMaxDist) {
+          // Its own street, but far away: an RPP with an arrival point, and probably a driveway.
+          const city = findCity(rec, nearby, force);
+          if (city.error) return { color: 'red', action: 'none', text: city.error };
+          return {
+            color: 'yellow', action: 'rpp', city: city.name, cityObj: city.city, streetName: ownNearest.names[0],
+            entry: entryPoint(ownNearest.near, p), target: ownNearest.near.point,
+            hnAlt: { segmentId: ownNearest.seg.id, street: ownNearest.names[0], dist: ownDist },
+            text: `RPP: tänav ${ownNearest.names[0]} on ${ownDist} m kaugusel – kas lisada juurdesõidutee?`
+              + (city.note ? `; ${city.note}` : ''),
+          };
+        }
         const walk = WALK_ROAD_TYPES.has(ownNearest.seg.roadType);
         return {
-          color: far ? 'yellow' : 'green', action: 'hn', segmentId: ownNearest.seg.id,
+          color: 'green', action: 'hn', segmentId: ownNearest.seg.id,
           target: ownNearest.near.point,
-          text: `majanumber ${rec.house} tänavale ${ownNearest.names[0]} (${Math.round(ownNearest.near.dist)} m)`
-            + (walk ? ', marsruuditav jalgtee' : '') + (far ? ' – kaugel, kontrolli' : ''),
+          text: `majanumber ${rec.house} tänavale ${ownNearest.names[0]} (${ownDist} m)`
+            + (walk ? ', marsruuditav jalgtee' : ''),
         };
       }
       if (nearest && !nearest.names.some(n => normStreet(n) === want)) {
@@ -583,7 +611,7 @@
       entry: nearest ? entryPoint(nearest.near, p) : null,
       target: nearest ? nearest.near.point : null,
       text: (nearest ? `${rec.short} sissepääs teelt ${nearest.names[0] || 'nimetu'} (${roadDist} m)` : `${rec.short}, teed pole lähedal`)
-        + (nearest && nearest.near.dist > CFG.venueAutoMax ? ' – tee on kaugel, kontrolli' : '')
+        + (nearest && nearest.near.dist > CFG.venueAutoMax ? ' – tee on kaugel, kas lisada juurdesõidutee?' : '')
         + (city.note ? `; ${city.note}` : ''),
     };
   }
@@ -626,6 +654,12 @@
 
   function apply(rec, d, opts = {}) {
     const p = [rec.lon, rec.lat];
+    if (d.action === 'hnToRpp') {
+      // The RPP first (it removes itself if its address can't be set), then the old house number.
+      const venueId = apply(rec, { ...d, action: 'rpp' }, opts);
+      sdk.DataModel.HouseNumbers.deleteHouseNumber({ houseNumberId: String(d.existing.id) });
+      return venueId;
+    }
     if (opts.asHouseNumber && d.hnAlt) {
       sdk.DataModel.HouseNumbers.addHouseNumber({ number: rec.house, point: pointGeom(placeSpot(p)), segmentId: d.hnAlt.segmentId });
       return null;
@@ -910,7 +944,7 @@
 
   // ------------------------------------------------------------------ queue flow
 
-  const ACTIONS = new Set(['hn', 'rpp', 'venue', 'move', 'fixStreet']);
+  const ACTIONS = new Set(['hn', 'rpp', 'venue', 'move', 'fixStreet', 'hnToRpp']);
 
   function pending(rec) {
     return !S.progress[rec.adr_id];
@@ -1226,7 +1260,7 @@
 
   function primaryButton(cur, color) {
     const label = primaryLabel(cur);
-    const iconName = { 'Lisa': 'checkmark', 'Nihuta': 'location-update-fill', 'Paranda tänav': 'map-edit' }[label] || 'chevron-right';
+    const iconName = { 'Lisa': 'checkmark', 'Nihuta': 'location-update-fill', 'Paranda tänav': 'map-edit', 'Muuda RPP-ks': 'home' }[label] || 'chevron-right';
     return btn('go', label, iconName, color);
   }
 
@@ -1322,6 +1356,7 @@
     if (!d || cur.applied || !ACTIONS.has(d.action)) return 'Järgmine';
     if (d.action === 'move') return 'Nihuta';
     if (d.action === 'fixStreet') return 'Paranda tänav';
+    if (d.action === 'hnToRpp') return 'Muuda RPP-ks';
     return 'Lisa';
   }
 
