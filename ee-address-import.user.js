@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         EE aadressid
 // @namespace    ee-waze-aadressid
-// @version      0.6.1
+// @version      0.6.3
 // @description  Eesti hooneaadresside lisamine WME-sse: majanumbrid, RPP-d ja kohad
 // @match        https://www.waze.com/*editor*
 // @match        https://beta.waze.com/*editor*
@@ -307,7 +307,7 @@
    * The first such address is yellow; once added, the city is loaded for the rest.
    * A name used by several settlements in the county is never guessed.
    */
-  function missingCity(rec, want) {
+  function missingCity(rec, want, force = false) {
     const counties = S.index && S.index.counties;
     const munis = counties && counties[rec.county];
     if (!munis) return { error: `asulat „${rec.settlement}” pole Waze'is` };
@@ -317,7 +317,7 @@
         if (normCity(name) === want) sameName++;
       }
     }
-    if (sameName > 1) {
+    if (sameName > 1 && !force) {
       return { error: `asulat „${rec.settlement}” pole Waze'is ja maakonnas on ${sameName} sama nimega asulat – lisa linn käsitsi` };
     }
     let stateId = null, countryId = null;
@@ -343,7 +343,7 @@
    *   3. the only one left, or a clearly nearest city centre (flagged),
    *   4. otherwise nothing is guessed.
    */
-  function findCity(rec, nearby) {
+  function findCity(rec, nearby, force = false) {
     const want = wantedCity(rec);
     if (!want) return { error: 'aadressil pole asulat' };
     const county = normCounty(rec.county);
@@ -354,7 +354,7 @@
       try { st = sdk.DataModel.States.getById({ stateId: c.stateId }); } catch (e) { /* not loaded */ }
       return !st || !st.name || normCounty(st.name) === county;
     });
-    if (!matches.length) return missingCity(rec, want);
+    if (!matches.length) return missingCity(rec, want, force);
     for (const s of nearby) {
       const hit = matches.find(c => c.name === s.city);
       if (hit) return { name: hit.name, city: hit };
@@ -369,6 +369,10 @@
       return { name: byDistance[0].c.name, city: byDistance[0].c, note: `${matches.length} sama nimega linna, valitud lähim – kontrolli` };
     }
     const base = matches[0].name.replace(/\s*\(.*\)\s*$/, '');
+    if (force) {
+      const pick = byDistance.length ? byDistance[0].c : matches[0];
+      return { name: pick.name, city: pick, note: `${matches.length} sama nimega linna, valitud ${pick.name} – kontrolli` };
+    }
     return { error: `${matches.length} Waze'i linna nimega „${base}” – vali linn käsitsi` };
   }
 
@@ -496,7 +500,13 @@
    * What to do with one address, from the live map.
    * Returns {color, action: 'hn'|'rpp'|'venue'|'held'|'none', text, ...}.
    */
-  async function evaluate(rec) {
+  /**
+   * What to do with one address. With {force: true} ("Lisa" on a card with nothing to add) nothing blocks adding:
+   * existing places and garage groups are ignored, a missing street still gives an RPP with the
+   * ADS street name, and the city is taken even if uncertain.
+   */
+  async function evaluate(rec, opts = {}) {
+    const force = !!opts.force;
     const p = [rec.lon, rec.lat];
     const nearby = segmentsAround(p, CFG.nearRadius);
     const roads = nearby.filter(s => NEAREST_ROAD_TYPES.has(s.seg.roadType));
@@ -509,7 +519,7 @@
       const allSegs = () => wide || (wide = segmentsAround(p, 0));
       const carries = s => s.names.some(n => normStreet(n) === want);
       const aliases = streetAliases(want, nearby.some(carries) ? nearby : allSegs());
-      const found = await findExisting(rec, p, own, aliases);
+      const found = force ? null : await findExisting(rec, p, own, aliases);
       if (found && !found.exact && found.kind === 'venue') {
         // Same number, another street: offer to correct the street if ADS's street is in Waze.
         const named = own[0] || allSegs().find(carries);
@@ -541,26 +551,29 @@
       }
       // Is the street on any loaded segment, even far away?
       const anywhere = ownNearest || allSegs().find(carries);
-      if (!anywhere) {
+      if (!anywhere && !force) {
         return { color: 'held', action: 'held', text: `tänavat „${rec.street}” pole Waze'is – nimeta segment` };
       }
-      const city = findCity(rec, nearby);
+      const city = findCity(rec, nearby, force);
       if (city.error) return { color: 'red', action: 'none', text: city.error };
-      if (!nearest) return { color: 'red', action: 'none', text: 'lähedal pole sõidetavat teed' };
-      const streetName = anywhere.names[0];        // the road's main name, also when ADS matched an alternative
+      if (!nearest && !force) return { color: 'red', action: 'none', text: 'lähedal pole sõidetavat teed' };
+      // The road's main name, also when ADS matched an alternative; without such a road, the ADS name.
+      const streetName = anywhere ? anywhere.names[0] : (rec.street || '').replace(/ tn$/, '');
       return {
-        color: 'yellow', action: 'rpp', city: city.name, cityObj: city.city, streetName, entry: entryPoint(nearest.near, p), target: nearest.near.point,
+        color: 'yellow', action: 'rpp', city: city.name, cityObj: city.city, streetName,
+        entry: nearest ? entryPoint(nearest.near, p) : null, target: nearest ? nearest.near.point : null,
         // You can choose a house number on the address's own street instead.
-        hnAlt: { segmentId: anywhere.seg.id, street: streetName, dist: Math.round(anywhere.near.dist) },
-        text: `RPP: lähim tee on ${nearest.names[0] || 'nimetu'} (${Math.round(nearest.near.dist)} m), mitte ${rec.street}`
+        hnAlt: anywhere ? { segmentId: anywhere.seg.id, street: streetName, dist: Math.round(anywhere.near.dist) } : null,
+        text: (nearest ? `RPP: lähim tee on ${nearest.names[0] || 'nimetu'} (${Math.round(nearest.near.dist)} m), mitte ${rec.street}`
+          : `RPP tänavale ${streetName}, teed pole lähedal`)
           + (city.note ? `; ${city.note}` : ''),
       };
     }
 
     // Place name: a venue.
-    const found = await findExisting(rec, p, []);
+    const found = force ? null : await findExisting(rec, p, []);
     if (found) return existingDecision(found, rec, p, nearest);
-    const city = findCity(rec, nearby);
+    const city = findCity(rec, nearby, force);
     if (city.error) return { color: 'red', action: 'none', text: city.error };
     // Green (added automatically) when a road is close enough and the city is certain.
     const roadDist = nearest ? Math.round(nearest.near.dist) : null;
@@ -902,6 +915,28 @@
     return show(nextIndex(S.pos));
   }
 
+  /** "Lisa" on a card with nothing to add: you know better than the script; add the address,
+   *  ignoring what blocked it. */
+  async function forceAdd() {
+    const cur = S.current;
+    if (!cur || cur.applied) return null;
+    const fresh = await evaluate(cur.rec, { force: true });
+    if (S.current !== cur) return null;
+    if (!ACTIONS.has(fresh.action)) { render(`Ei saa lisada: ${fresh.text}`); return null; }
+    cur.decision = fresh;
+    drawCurrent(cur.rec, fresh);
+    try {
+      apply(cur.rec, fresh);
+      cur.applied = true;
+      setProgress(cur.rec.adr_id, 'added');
+      logEvent(cur.rec, 'green', `lisatud käsitsi: ${fresh.text}`);
+      render('Lisatud – kontrolli ja vajuta Järgmine.');
+    } catch (e) {
+      render(`Viga: ${e.message || e}`);
+    }
+    return null;
+  }
+
   /** Instead of the proposed RPP: a house number on the address's own street. */
   async function addAsHouseNumber() {
     const cur = S.current;
@@ -1142,6 +1177,7 @@
         + btn('skip', 'Jäta vahele', 'chevron-double-right', 'text')
         + (cur ? btn('exists', 'On olemas', 'location-check-fill', 'text') : '')
         + (d && !cur.applied && d.hnAlt ? btn('asHn', `Majanumbriks (${esc(d.hnAlt.street)})`, 'home') : '')
+        + (d && !cur.applied && !ACTIONS.has(d.action) ? btn('force', 'Lisa', 'plus', 'text') : '')
         + primaryButton(cur, mode === 'off' ? 'primary' : 'secondary')
         + '</div>';
     }
@@ -1230,6 +1266,7 @@
     else if (act === 'jump') jumpToCurrent();
     else if (act === 'asHn') addAsHouseNumber();
     else if (act === 'selectExisting') selectExisting();
+    else if (act === 'force') forceAdd();
     else if (act === 'back') back();
     else if (act === 'accept') acceptGreenInView();
     else if (act === 'area') nextArea();
