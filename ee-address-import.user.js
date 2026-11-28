@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         EE aadressid
 // @namespace    ee-waze-aadressid
-// @version      0.4.3
+// @version      0.4.4
 // @description  Eesti hooneaadresside lisamine WME-sse: majanumbrid, RPP-d ja kohad
 // @match        https://www.waze.com/*editor*
 // @match        https://beta.waze.com/*editor*
@@ -51,9 +51,11 @@
 
   // Road types used to find the nearest road: no freeways or ramps.
   const NEAREST_ROAD_TYPES = new Set([1, 2, 6, 7, 8, 17, 20, 22]);
-  // Road types that can carry an address's street name, walking paths included: a pedestrian
-  // street such as Hariduse in Viljandi is the address's own street.
-  const WALK_ROAD_TYPES = new Set([5, 9, 10]);
+  // Road types that can carry an address's street name. Of the walking paths only the routable
+  // one counts (type 5, "End point path": navigation can end on it), so a pedestrian street such
+  // as Hariduse in Viljandi is the address's own street. Walkways (9) and non-routable paths (10)
+  // never count.
+  const WALK_ROAD_TYPES = new Set([5]);
   const STREET_ROAD_TYPES = new Set([1, 2, 3, 4, 6, 7, 8, 17, 20, 22, ...WALK_ROAD_TYPES]);
 
   // WME's own palette (safe, cautious, alarming); purple for "street missing".
@@ -470,10 +472,10 @@
         const far = ownNearest.near.dist > CFG.farHouseNumber;
         const walk = WALK_ROAD_TYPES.has(ownNearest.seg.roadType);
         return {
-          color: far || walk ? 'yellow' : 'green', action: 'hn', segmentId: ownNearest.seg.id,
+          color: far ? 'yellow' : 'green', action: 'hn', segmentId: ownNearest.seg.id,
           target: ownNearest.near.point,
           text: `majanumber ${rec.house} tänavale ${ownNearest.names[0]} (${Math.round(ownNearest.near.dist)} m)`
-            + (walk ? ' – jalgtee, kontrolli' : '') + (far ? ' – kaugel, kontrolli' : ''),
+            + (walk ? ', marsruuditav jalgtee' : '') + (far ? ' – kaugel, kontrolli' : ''),
         };
       }
       if (nearest && !nearest.names.some(n => normStreet(n) === want)) {
