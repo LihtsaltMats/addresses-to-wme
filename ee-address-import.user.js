@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         EE aadressid
 // @namespace    ee-waze-aadressid
-// @version      0.8.3
+// @version      0.8.6
 // @description  Eesti hooneaadresside lisamine WME-sse: majanumbrid, RPP-d ja kohad
 // @match        https://www.waze.com/*editor*
 // @match        https://beta.waze.com/*editor*
@@ -41,7 +41,11 @@
     hnMaxDist: 50,          // m: further from its street, an address becomes an RPP (probably needs a driveway)
     venueAutoMax: 50,       // m: a place-name venue is added automatically (green) when a road is this close;
                             //    further away it probably needs a road (driveway) drawn first
-    viewRadius: 250,        // m: "in view" for accept-in-view and auto mode
+    viewRadius: 250,        // m: how far "Järgmine ala" looks
+    viewMargin: 100,        // m: an address counts as in view only this far inside the visible map,
+                            //    so the roads around it are loaded too
+    recheckCentered: 40,    // m: a non-green result for an address further than this from the map
+                            //    centre is checked again with the map centred on it
     entryOffset: 10,        // m: RPP/venue arrival point this far to the side of the road, on the
                             //    place's side (never more than halfway), so moving the road doesn't
                             //    move it and navigation can say "on your left/right"
@@ -532,15 +536,22 @@
   /**
    * What an existing place lacks compared with what the script would create today: its name as in
    * ADS (named venues), lock level 2, a Google link (named venues) and the right address (the
-   * Waze city; no street on a named venue). The arrival point is left alone: an editor's one on an
-   * old place is more likely right than a computed one.
+   * Waze city; no street on a named venue). Arrival point: a missing one is always added where a
+   * new place would get it. An existing one is moved there only when something else is being
+   * fixed anyway; on its own it is never a reason to touch the place.
    */
-  function placeFixes(found, rec, nearby) {
+  function placeFixes(found, rec, nearby, nearest, p) {
     const fixes = [], fix = {};
     if (found.kind !== 'venue' || !found.canMove) return { fixes, fix };
     const named = !found.residential && rec.kind === 'place';
     if (named && found.name !== rec.short) { fixes.push(`nimi „${rec.short}”`); fix.name = rec.short; }
     if ((found.lockRank || 0) < CFG.lockRank) { fixes.push('lukk L2'); fix.lock = true; }
+    const entry = nearest ? entryPoint(nearest.near, p) : null;
+    const hadArrival = found.navigationPoints.length > 0;
+    if (!hadArrival && entry) {
+      fixes.push(`sissepääs teelt ${nearest.names[0] || 'nimetu'}`);
+      fix.entry = entry;
+    }
     if (named && !found.links) { fixes.push('Google link'); fix.google = true; }
     const city = findCity(rec, nearby || [], false);
     const certain = !city.error && !city.note && !city.created;
@@ -556,6 +567,14 @@
         streetName: named ? '' : (found.streetName || ''),
         houseNumber: named ? undefined : rec.house,
       };
+    }
+    if (hadArrival && entry && fixes.length) {
+      const primary = found.navigationPoints.find(n => n.isPrimary) || found.navigationPoints[0];
+      const at = primary && primary.point && primary.point.coordinates;
+      if (!at || distance(at, entry) > CFG.navKeep) {
+        fixes.push(`sissepääs teele ${nearest.names[0] || 'nimetu'}`);
+        fix.entry = entry;
+      }
     }
     return { fixes, fix };
   }
@@ -577,12 +596,12 @@
           + (navOk ? ', sissepääs on korras' : `; uus sissepääs ${nearest.names[0] || 'nimetu'} tee äärde`),
       };
     }
-    const { fixes, fix } = placeFixes(found, rec, nearby);
+    const { fixes, fix } = placeFixes(found, rec, nearby, nearest, p);
     if (fixes.length) {
       // Green: name, lock level, Google link and address are safe to fix without asking.
       return {
         color: 'green', action: 'tidy', existing: found, fix,
-        target: found.coords || null,
+        target: fix.entry || found.coords || null,
         text: `${found.text}; korrasta: ${fixes.join(', ')}`,
       };
     }
@@ -766,6 +785,7 @@
       if (d.fix.name) changes.name = d.fix.name;
       if (d.fix.lock) changes.lockRank = CFG.lockRank;
       if (Object.keys(changes).length) sdk.DataModel.Venues.updateVenue({ venueId, ...changes });
+      if (d.fix.entry) setArrival(venueId, d.fix.entry);
       if (d.fix.address) {
         const f = d.fix.address;
         const extra = { streetName: f.streetName };
@@ -1045,9 +1065,18 @@
     });
   }
 
-  async function moveTo(rec) {
+  /** Waits until WME has stopped loading map data (returns at once when nothing is arriving). */
+  async function settle() {
+    if (dataEvents) await dataQuiet(CFG.dataQuiet, Date.now() + CFG.dataWait);
+  }
+
+  function centreDistance(rec) {
     const c = sdk.Map.getMapCenter();
-    if (sdk.Map.getZoomLevel() >= CFG.zoom && distance([c.lon, c.lat], [rec.lon, rec.lat]) < CFG.viewRadius / 2) return;
+    return distance([c.lon, c.lat], [rec.lon, rec.lat]);
+  }
+
+  async function moveTo(rec, force = false) {
+    if (!force && inView(rec)) { await settle(); return; }   // after you pan, data may still be arriving
     const deadline = Date.now() + CFG.dataWait;
     const loaded = sdk.Events.once({ eventName: 'wme-map-data-loaded' });
     sdk.Map.setMapCenter({ lonLat: { lon: rec.lon, lat: rec.lat }, zoomLevel: CFG.zoom });
@@ -1057,9 +1086,20 @@
     else await sleep(1000);
   }
 
+  /** In view = inside the visible map at editing zoom, at least viewMargin from its edges, so the
+   *  roads around the address are loaded. (Before, this was a 250 m circle round the centre, which
+   *  reached past the screen's edges.) */
   function inView(rec) {
-    const c = sdk.Map.getMapCenter();
-    return distance([c.lon, c.lat], [rec.lon, rec.lat]) <= CFG.viewRadius;
+    try {
+      if (sdk.Map.getZoomLevel() < CFG.zoom) return false;
+      const [left, bottom, right, top] = sdk.Map.getMapExtent();
+      const P = projector(rec.lon, rec.lat);
+      const [x1, y1] = P.to([left, bottom]), [x2, y2] = P.to([right, top]);
+      const m = CFG.viewMargin;
+      return x1 <= -m && x2 >= m && y1 <= -m && y2 >= m;
+    } catch (e) {
+      return false;
+    }
   }
 
   // ------------------------------------------------------------------ queue flow
@@ -1081,7 +1121,14 @@
     S.current = { rec, decision: null, applied: false };
     render('Kontrollin…');
     if (move) await moveTo(rec);
-    const d = await evaluate(rec);
+    let d = await evaluate(rec);
+    if (move && d.color !== 'green' && centreDistance(rec) > CFG.recheckCentered) {
+      // Not green while off-centre: check again with the map centred on it, in case roads
+      // around it weren't loaded.
+      await moveTo(rec, true);
+      if (S.current !== null && S.current.rec !== rec) return null;
+      d = await evaluate(rec);
+    }
     S.current.decision = d;
     if (d.status === 'exists') setProgress(rec.adr_id, 'exists');
     if (d.action === 'held') holdForStreet(rec);
@@ -1251,6 +1298,7 @@
     S.running = true;
     let added = 0;
     try {
+      await settle();
       for (const rec of S.queue.slice()) {
         if (!pending(rec) || !inView(rec)) continue;
         if (saveLimitReached()) { render('Salvesta enne jätkamist (100 muudatust).'); break; }
@@ -1674,7 +1722,7 @@
 
   // For tests outside WME.
   if (typeof module !== 'undefined') {
-    module.exports = { flushProgress, chooseGoogleMatch, linkText, logEvent, logDecision, refreshCurrent, dataQuiet, _dataArrived: () => noteDataArrival(null), apply, placeSpot, entryPoint, normStreet, normCity, normCounty, wantedCity, nearestOnLine, orderQueue, houseKey, evaluate,
+    module.exports = { inView, flushProgress, chooseGoogleMatch, linkText, logEvent, logDecision, refreshCurrent, dataQuiet, _dataArrived: () => noteDataArrival(null), apply, placeSpot, entryPoint, normStreet, normCity, normCounty, wantedCity, nearestOnLine, orderQueue, houseKey, evaluate,
       loadProgress, onSaved, setProgress, _setSdk: s => { sdk = s; }, _state: S };
   }
 })();
