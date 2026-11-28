@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         EE aadressid
 // @namespace    ee-waze-aadressid
-// @version      0.8.6
+// @version      0.9.0
 // @description  Eesti hooneaadresside lisamine WME-sse: majanumbrid, RPP-d ja kohad
 // @match        https://www.waze.com/*editor*
 // @match        https://beta.waze.com/*editor*
@@ -484,7 +484,7 @@
       // address is, also when a venue later becomes a house with a number. Area places stay.
       const hit = (exact, text) => ({ exact, text, kind: 'venue', id: v.id, dist, coords: c,
         canMove: v.geometry.type === 'Point', navigationPoints: v.navigationPoints || [],
-        name: v.name || '', lockRank: v.lockRank, links: (v.externalProviderIds || []).length, residential: !!v.isResidential,
+        name: v.name || '', images: (v.images || []).length, lockRank: v.lockRank, links: (v.externalProviderIds || []).length, residential: !!v.isResidential,
         cityName: a && a.city && a.city.name, streetName: a && a.street && a.street.name });
       const street = a && a.street && a.street.name ? normStreet(a.street.name) : '';
       if (rec.kind === 'place') {
@@ -533,6 +533,21 @@
    * never automatic), and its arrival point is checked at the same time. House numbers are
    * never moved.
    */
+  /** Arrival point for a place standing at pt: next to the nearest drivable road, on pt's side. */
+  function arrivalFor(pt) {
+    const road = segmentsAround(pt, CFG.nearRadius).find(s => NEAREST_ROAD_TYPES.has(s.seg.roadType));
+    return road ? { entry: entryPoint(road.near, pt), road: road.names[0] || 'nimetu' } : null;
+  }
+
+  /** Lock level other than 2 (lockRank 1)? Places the script touches get exactly level 2:
+   *  lower locks are raised and higher ones lowered. */
+  const lockWrong = found => found && found.kind === 'venue' && (found.lockRank || 0) !== CFG.lockRank;
+
+  /** Sets an existing place's lock to level 2 when it is anything else. */
+  function setLock(found) {
+    if (lockWrong(found)) sdk.DataModel.Venues.updateVenue({ venueId: String(found.id), lockRank: CFG.lockRank });
+  }
+
   /**
    * What an existing place lacks compared with what the script would create today: its name as in
    * ADS (named venues), lock level 2, a Google link (named venues) and the right address (the
@@ -545,11 +560,15 @@
     if (found.kind !== 'venue' || !found.canMove) return { fixes, fix };
     const named = !found.residential && rec.kind === 'place';
     if (named && found.name !== rec.short) { fixes.push(`nimi „${rec.short}”`); fix.name = rec.short; }
-    if ((found.lockRank || 0) < CFG.lockRank) { fixes.push('lukk L2'); fix.lock = true; }
-    const entry = nearest ? entryPoint(nearest.near, p) : null;
+    if (lockWrong(found)) { fixes.push('lukk L2'); fix.lock = true; }
+    // The arrival point is worked out from where the place actually is, not from the ADS point:
+    // an old place can stand on the other side of the road from its address point.
+    const arrival = found.coords ? arrivalFor(found.coords)
+      : (nearest ? { entry: entryPoint(nearest.near, p), road: nearest.names[0] || 'nimetu' } : null);
+    const entry = arrival && arrival.entry;
     const hadArrival = found.navigationPoints.length > 0;
     if (!hadArrival && entry) {
-      fixes.push(`sissepääs teelt ${nearest.names[0] || 'nimetu'}`);
+      fixes.push(`sissepääs teelt ${arrival.road}`);
       fix.entry = entry;
     }
     if (named && !found.links) { fixes.push('Google link'); fix.google = true; }
@@ -572,7 +591,7 @@
       const primary = found.navigationPoints.find(n => n.isPrimary) || found.navigationPoints[0];
       const at = primary && primary.point && primary.point.coordinates;
       if (!at || distance(at, entry) > CFG.navKeep) {
-        fixes.push(`sissepääs teele ${nearest.names[0] || 'nimetu'}`);
+        fixes.push(`sissepääs teele ${arrival.road}`);
         fix.entry = entry;
       }
     }
@@ -582,7 +601,7 @@
   function existingDecision(found, rec, p, nearest, nearby) {
     const shown = { existing: found, target: found.coords || null };
     if (!found.exact) return { color: 'red', action: 'none', text: found.text, ...shown };
-    if (found.covered) return { color: 'red', action: 'none', text: found.text, status: 'exists', ...shown };
+    if (found.covered) return { color: 'grey', action: 'none', text: found.text, status: 'exists', ...shown };
     const spot = placeSpot(p);
     const off = found.coords ? distance(spot, found.coords) : 0;
     if (S.settings.offerMoves && found.canMove && off > CFG.nudgeMin && found.dist <= CFG.nudgeMax) {
@@ -593,7 +612,8 @@
         color: 'yellow', action: 'move', existing: found, spot, newEntry: navOk ? null : entry,
         target: navOk ? null : entry,
         text: `${found.text}; nihuta ${off.toFixed(1)} m oma kohale`
-          + (navOk ? ', sissepääs on korras' : `; uus sissepääs ${nearest.names[0] || 'nimetu'} tee äärde`),
+          + (navOk ? ', sissepääs on korras' : `; uus sissepääs ${nearest.names[0] || 'nimetu'} tee äärde`)
+          + (lockWrong(found) ? ', lukk L2' : ''),
       };
     }
     const { fixes, fix } = placeFixes(found, rec, nearby, nearest, p);
@@ -605,7 +625,7 @@
         text: `${found.text}; korrasta: ${fixes.join(', ')}`,
       };
     }
-    return { color: 'red', action: 'none', text: found.text, status: 'exists', ...shown };
+    return { color: 'grey', action: 'none', text: found.text, status: 'exists', ...shown };
   }
 
   /**
@@ -641,7 +661,7 @@
           return {
             color: 'yellow', action: 'fixStreet', existing: found, streetName, city: city.name, cityObj: city.city,
             text: `numbriga ${rec.house} koht on ${Math.round(found.dist)} m kaugusel tänaval „${found.street || 'puudub'}”;`
-              + ` ADS-is on tänav „${rec.street}” – paranda tänav`,
+              + ` ADS-is on tänav „${rec.street}” – paranda tänav` + (lockWrong(found) ? ', lukk L2' : ''),
           };
         }
       }
@@ -660,6 +680,11 @@
       if (found && found.exact && found.kind === 'venue' && found.residential && !found.covered) {
         // An existing RPP: would this address get a house number today (own street nearest, within 50 m)?
         const would = await evaluate(rec, { force: true });
+        // An RPP with photos is never turned into a house number: deleting it would lose them.
+        if (would.action === 'hn' && found.images) {
+          const dec = existingDecision(found, rec, p, nearest, nearby);
+          return { ...dec, text: `${dec.text}; majanumbriks ei muudeta, sest RPP-l on ${found.images} pilti` };
+        }
         if (would.action === 'hn') {
           return {
             ...would, color: 'yellow', action: 'rppToHn', existing: found,
@@ -702,7 +727,7 @@
       }
       const city = findCity(rec, nearby, force);
       if (city.error) return { color: 'red', action: 'none', text: city.error };
-      if (!nearest && !force) return { color: 'red', action: 'none', text: 'lähedal pole sõidetavat teed' };
+      if (!nearest && !force) return { color: 'red', action: 'none', text: 'lähedal pole sõidetavat teed', noRoad: true };
       // The road's main name, also when ADS matched an alternative; without such a road, the ADS name.
       const streetName = anywhere ? anywhere.names[0] : (rec.street || '').replace(/ tn$/, '');
       return {
@@ -725,7 +750,7 @@
     const roadDist = nearest ? Math.round(nearest.near.dist) : null;
     const auto = nearest && nearest.near.dist <= CFG.venueAutoMax && !city.note;   // includes a city to be added
     return {
-      color: auto ? 'green' : 'yellow', action: 'venue', city: city.name, cityObj: city.city,
+      color: auto ? 'green' : 'yellow', action: 'venue', city: city.name, cityObj: city.city, noRoad: !nearest,
       entry: nearest ? entryPoint(nearest.near, p) : null,
       target: nearest ? nearest.near.point : null,
       text: (nearest ? `${rec.short} sissepääs teelt ${nearest.names[0] || 'nimetu'} (${roadDist} m)` : `${rec.short}, teed pole lähedal`)
@@ -809,6 +834,7 @@
       sdk.DataModel.Venues.updateAddress({
         venueId, addressData: placeAddress(d, { streetName: d.streetName, houseNumber: rec.house }),
       });
+      setLock(d.existing);
       sdk.Editing.setSelection({ selection: { ids: [venueId], objectType: 'venue' } });
       return null;
     }
@@ -816,6 +842,7 @@
       const e = d.existing;
       sdk.DataModel.Venues.updateVenue({ venueId: e.id, geometry: pointGeom(d.spot) });
       if (d.newEntry) setArrival(e.id, d.newEntry);
+      setLock(e);
       sdk.Editing.setSelection({ selection: { ids: [e.id], objectType: 'venue' } });
       return null;
     }
@@ -1129,6 +1156,13 @@
       if (S.current !== null && S.current.rec !== rec) return null;
       d = await evaluate(rec);
     }
+    if (move && d.noRoad) {
+      // "No road nearby" is usually an area WME hadn't finished loading: wait longer, check again.
+      await sleep(1500);
+      await settle();
+      if (S.current !== null && S.current.rec !== rec) return null;
+      d = await evaluate(rec);
+    }
     S.current.decision = d;
     if (d.status === 'exists') setProgress(rec.adr_id, 'exists');
     if (d.action === 'held') holdForStreet(rec);
@@ -1339,7 +1373,12 @@
         // Addresses already in view first (alphabetical among them), then the next one in the list.
         let i = S.queue.findIndex(r => open(r) && inView(r));
         if (i < 0) i = S.queue.findIndex(open);
-        if (i < 0) { render('Järjekord on läbi.'); break; }
+        if (i < 0) {
+          S.current = null;
+          try { sdk.Map.removeAllFeaturesFromLayer({ layerName: LAYER }); } catch (e) { /* ignore */ }
+          render('Järjekord on läbi – kõik aadressid on üle vaadatud.');
+          break;
+        }
         seen.add(S.queue[i].adr_id);
         const d = await show(i);
         if (!d) break;
@@ -1494,7 +1533,7 @@
                    <div class="eea-sub">${esc(cur.rec.settlement || '')} · ${cur.rec.kind === 'street' ? 'tänavaaadress' : 'kohanimi'}${cur.rec.pending ? ' · ootel' : ''}</div>
                    <div class="eea-dec">${d ? esc(d.text) : 'Kontrollin…'}</div>
                    ${d && d.existing ? `<div class="eea-link eea-existing" data-a="selectExisting">${icon('location')} ${d.existing.kind === 'venue' ? 'Vali olemasolev koht' : 'Näita olemasolevat majanumbrit'}</div>` : ''}`
-                : '<div class="eea-sub">Vali asula, vajuta Laadi ja siis Järgmine.</div>'}
+                : `<div class="eea-sub">${S.queue.length && !S.queue.some(pending) ? 'Kõik selle asula aadressid on üle vaadatud.' : 'Vali asula, vajuta Laadi ja siis Järgmine.'}</div>`}
         </div>
         <div class="eea-buttons">${buttons}</div>
         <div class="eea-msg">${esc(message)}</div>
@@ -1633,6 +1672,7 @@
     .eea-yellow .eea-addr .w-icon { color: var(--cautious_variant); }
     .eea-red .eea-addr .w-icon { color: var(--alarming); }
     .eea-held .eea-addr .w-icon { color: #7a5cc7; }
+    .eea-grey .eea-addr .w-icon { color: var(--content_p3); }
     .eea-addr { font-weight: 600; font-size: 14px; }
     .eea-jump { cursor: pointer; }
     .eea-jump:hover { color: var(--primary_variant); }
