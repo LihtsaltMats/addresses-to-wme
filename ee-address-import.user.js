@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         EE aadressid
 // @namespace    ee-waze-aadressid
-// @version      0.5.3
+// @version      0.6.1
 // @description  Eesti hooneaadresside lisamine WME-sse: majanumbrid, RPP-d ja kohad
 // @match        https://www.waze.com/*editor*
 // @match        https://beta.waze.com/*editor*
@@ -39,6 +39,7 @@
     navKeep: 3,             // m: an existing arrival point this close to the proposed one is kept
     sameRoadSlack: 5,       // m: own street counts as nearest if within this of the nearest road
     farHouseNumber: 150,    // m: a house number this far from its street needs a look (yellow)
+    venueAutoMax: 150,      // m: a place-name venue is added automatically (green) when a road is this close
     viewRadius: 250,        // m: "in view" for accept-in-view and auto mode
     entryOffset: 5,         // m: RPP/venue arrival point this far off the road, towards the place
                             //    (never more than halfway), so moving the road doesn't move it
@@ -292,6 +293,47 @@
     return (s || '').normalize('NFC').toLowerCase().replace(/ maakond$/, '').replace(/maa$/, '').trim();
   }
 
+  /** The ADS settlement as a Waze city name: without the type word; Tallinn for its districts. */
+  function cityNameFor(rec) {
+    const s = rec.settlement || '';
+    if (/ linnaosa$/.test(s)) return (rec.municipality || '').replace(/ linn$/, '');
+    return s.replace(/ (küla|alevik|alev|linn)$/, '');
+  }
+
+  /**
+   * No loaded Waze city matches. WME only loads the cities used by roads and places in view, so
+   * the city often exists all the same. If the name is unique in its county (ADS names are
+   * reliable), the ADS name is used: WME takes the existing city of that name or creates it.
+   * The first such address is yellow; once added, the city is loaded for the rest.
+   * A name used by several settlements in the county is never guessed.
+   */
+  function missingCity(rec, want) {
+    const counties = S.index && S.index.counties;
+    const munis = counties && counties[rec.county];
+    if (!munis) return { error: `asulat „${rec.settlement}” pole Waze'is` };
+    let sameName = 0;
+    for (const m of Object.values(munis)) {
+      for (const name of Object.keys(m.settlements || {})) {
+        if (normCity(name) === want) sameName++;
+      }
+    }
+    if (sameName > 1) {
+      return { error: `asulat „${rec.settlement}” pole Waze'is ja maakonnas on ${sameName} sama nimega asulat – lisa linn käsitsi` };
+    }
+    let stateId = null, countryId = null;
+    try {
+      const st = sdk.DataModel.States.getAll().find(x => x.name && normCounty(x.name) === normCounty(rec.county));
+      if (st) stateId = st.id;
+    } catch (e) { /* not loaded */ }
+    try {
+      const any = sdk.DataModel.Cities.getAll().find(c => c.countryId != null);
+      if (any) countryId = any.countryId;
+    } catch (e) { /* not loaded */ }
+    const name = cityNameFor(rec);
+    return { name, city: { stateId, countryId: countryId == null ? 67 : countryId }, created: true,
+      note: `linna „${name}” ei leitud – lisatakse` };
+  }
+
   /**
    * The Waze city for an address: {name, note?} or {error}.
    * The same settlement name is used in many municipalities and counties ("Villa (Lasva v)",
@@ -312,7 +354,7 @@
       try { st = sdk.DataModel.States.getById({ stateId: c.stateId }); } catch (e) { /* not loaded */ }
       return !st || !st.name || normCounty(st.name) === county;
     });
-    if (!matches.length) return { error: `asulat „${rec.settlement}” pole Waze'is` };
+    if (!matches.length) return missingCity(rec, want);
     for (const s of nearby) {
       const hit = matches.find(c => c.name === s.city);
       if (hit) return { name: hit.name, city: hit };
@@ -520,10 +562,15 @@
     if (found) return existingDecision(found, rec, p, nearest);
     const city = findCity(rec, nearby);
     if (city.error) return { color: 'red', action: 'none', text: city.error };
+    // Green (added automatically) when a road is close enough and the city is certain.
+    const roadDist = nearest ? Math.round(nearest.near.dist) : null;
+    const auto = nearest && nearest.near.dist <= CFG.venueAutoMax && !city.note;   // includes a city to be added
     return {
-      color: 'yellow', action: 'venue', city: city.name, cityObj: city.city, entry: nearest ? entryPoint(nearest.near, p) : null,
+      color: auto ? 'green' : 'yellow', action: 'venue', city: city.name, cityObj: city.city,
+      entry: nearest ? entryPoint(nearest.near, p) : null,
       target: nearest ? nearest.near.point : null,
-      text: (nearest ? `${rec.short} sissepääs teelt ${nearest.names[0] || 'nimetu'}` : `${rec.short}, teed pole lähedal`)
+      text: (nearest ? `${rec.short} sissepääs teelt ${nearest.names[0] || 'nimetu'} (${roadDist} m)` : `${rec.short}, teed pole lähedal`)
+        + (nearest && nearest.near.dist > CFG.venueAutoMax ? ' – tee on kaugel, kontrolli' : '')
         + (city.note ? `; ${city.note}` : ''),
     };
   }
@@ -611,8 +658,11 @@
         try { sdk.DataModel.Venues.deleteVenue({ venueId }); } catch (e2) { /* already gone */ }
         throw e;
       }
-      sdk.Editing.setSelection({ selection: { ids: [venueId], objectType: 'venue' } });
-      if (d.action === 'venue') prefillGoogleLink(rec.short);
+      if (!opts.auto) {
+        // Added by you: select it, and for a venue open the Google link search.
+        sdk.Editing.setSelection({ selection: { ids: [venueId], objectType: 'venue' } });
+        if (d.action === 'venue') prefillGoogleLink(rec.short);
+      }
       return venueId;
     }
     return null;
@@ -839,6 +889,10 @@
         }
         if (d.action === 'move') { render('Nihutatud – kontrolli ja vajuta Järgmine.'); return null; }
         if (d.action === 'fixStreet') { render('Tänav parandatud – kontrolli ja vajuta Järgmine.'); return null; }
+        if (S.settings.mode === 'auto' && S.settings.autoStopGreen && d.color === 'green') {
+          render('Lisatud.');
+          return runAuto();
+        }
         render('Lisatud – kontrolli ja vajuta Järgmine.');
       } catch (e) {
         render(`Viga: ${e.message || e}`);
@@ -925,7 +979,7 @@
         if (d.status === 'exists') { setProgress(rec.adr_id, 'exists'); logDecision(rec, d); continue; }
         if (d.action === 'held') { holdForStreet(rec); logDecision(rec, d); continue; }
         if (d.color !== 'green') { logEvent(rec, d.color, `jäi sulle: ${d.text}`); continue; }
-        try { apply(rec, d); setProgress(rec.adr_id, 'added'); logEvent(rec, 'green', d.text); added++; }
+        try { apply(rec, d, { auto: true }); setProgress(rec.adr_id, 'added'); logEvent(rec, 'green', d.text); added++; }
         catch (e) { logEvent(rec, 'red', `viga: ${e.message || e}`); console.warn(SCRIPT_NAME, e); }
       }
     } finally {
@@ -965,7 +1019,7 @@
         if (d.action === 'none' || d.action === 'held') { logDecision(S.current.rec, d); continue; }   // nothing to add
         if (d.color !== 'green') { logEvent(S.current.rec, d.color, `peatus: ${d.text}`); render('Peatatud: see aadress vajab sind.'); break; }
         if (S.settings.autoStopGreen) { render('Peatatud: vaata üle ja vajuta Lisa – töö jätkub ise.'); break; }
-        apply(S.current.rec, d);
+        apply(S.current.rec, d, { auto: true });
         S.current.applied = true;
         setProgress(S.current.rec.adr_id, 'added');
         logEvent(S.current.rec, 'green', d.text);
