@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         EE aadressid
 // @namespace    ee-waze-aadressid
-// @version      0.4.4
+// @version      0.4.6
 // @description  Eesti hooneaadresside lisamine WME-sse: majanumbrid, RPP-d ja kohad
 // @match        https://www.waze.com/*editor*
 // @match        https://beta.waze.com/*editor*
@@ -215,6 +215,7 @@
     offsetEast: 3,          // m: new house numbers and places sit this far east of the address point
     offsetNorth: 0,         // m: ...and this far north, so the number on the map stays readable
     offerMoves: false,      // offer to move existing RPPs and venues onto their spot (always confirmed)
+    autoStopGreen: false,   // auto mode also stops at green proposals; Lisa then continues the run
   };
 
   let sdk = null;
@@ -345,6 +346,16 @@
    * Returns {exact, text, kind: 'venue'|'hn', id, dist}. exact = same number and street (or
    * same place name); not exact = same number close by but another or no street.
    */
+  /** Every name, main and alternative, of the roads that carry this street name: a place whose
+   *  street is any of them (e.g. "Carl Robert Jakobsoni" for "C. R. Jakobsoni") is on this street. */
+  function streetAliases(want, segs) {
+    const out = new Set([want]);
+    for (const s of segs) {
+      if (s.names.some(n => normStreet(n) === want)) for (const n of s.names) out.add(normStreet(n));
+    }
+    return out;
+  }
+
   /** "6c/7" -> "6c"; null when the number has no part after a slash. */
   function baseNumber(h) {
     const m = /^([^/]+)\/.+$/.exec(h || '');
@@ -357,7 +368,8 @@
     return n === b || n.startsWith(b + '/');
   }
 
-  async function findExisting(rec, p, streetSegs) {
+  async function findExisting(rec, p, streetSegs, aliases) {
+    const onStreet = name => (aliases ? aliases.has(name) : name === normStreet(rec.street));
     let loose = null;
     // Non-residential parts of one group, such as a row of garage boxes 6c/1 … 6c/7, need no
     // address each once the group has one: the base number or another part on the same street.
@@ -382,12 +394,12 @@
           return hit(true, `koht „${rec.short}” on juba olemas (vanem kuju)`);
         }
       } else if (base && !covered && a && a.houseNumber && dist <= CFG.partRadius
-                 && street === normStreet(rec.street) && coversPart(a.houseNumber, base)) {
+                 && onStreet(street) && coversPart(a.houseNumber, base)) {
         covered = { exact: true, covered: true, kind: 'venue', id: v.id, dist, canMove: false,
           text: `kuulub aadressi ${rec.street} ${base} alla (${rec.street} ${a.houseNumber} on olemas) – eraldi pole vaja` };
       }
       if (rec.kind === 'street' && a && normNum(a.houseNumber) === normNum(rec.house)) {
-        if (street === normStreet(rec.street)) return hit(true, `koht aadressiga ${rec.short} on juba olemas`);
+        if (onStreet(street)) return hit(true, `koht aadressiga ${rec.short} on juba olemas`);
         if (dist <= CFG.sameNumberRadius && !loose) {
           loose = hit(false, `numbriga ${rec.house} koht on juba ${Math.round(dist)} m kaugusel`
             + ` (tänav: ${a.street && a.street.name ? a.street.name : 'puudub'}) – kontrolli`);
@@ -451,13 +463,17 @@
     if (rec.kind === 'street') {
       const want = normStreet(rec.street);
       const own = nearby.filter(s => STREET_ROAD_TYPES.has(s.seg.roadType) && s.names.some(n => normStreet(n) === want));
-      const found = await findExisting(rec, p, own);
+      let wide = null;
+      const allSegs = () => wide || (wide = segmentsAround(p, 0));
+      const carries = s => s.names.some(n => normStreet(n) === want);
+      const aliases = streetAliases(want, nearby.some(carries) ? nearby : allSegs());
+      const found = await findExisting(rec, p, own, aliases);
       if (found && !found.exact && found.kind === 'venue') {
         // Same number, another street: offer to correct the street if ADS's street is in Waze.
-        const named = own[0] || segmentsAround(p, 0).find(s => s.names.some(n => normStreet(n) === want));
+        const named = own[0] || allSegs().find(carries);
         const city = findCity(rec, nearby);
         if (named && !city.error) {
-          const streetName = named.names.find(n => normStreet(n) === want);
+          const streetName = named.names[0];       // the road's main name
           return {
             color: 'yellow', action: 'fixStreet', existing: found, streetName, city: city.name, cityObj: city.city,
             text: `numbriga ${rec.house} koht on ${Math.round(found.dist)} m kaugusel tänaval „${found.street || 'puudub'}”;`
@@ -482,14 +498,14 @@
         logMismatch(rec, roads.slice(0, 3).flatMap(s => s.names));
       }
       // Is the street on any loaded segment, even far away?
-      const anywhere = ownNearest || segmentsAround(p, 0).find(s => s.names.some(n => normStreet(n) === want));
+      const anywhere = ownNearest || allSegs().find(carries);
       if (!anywhere) {
         return { color: 'held', action: 'held', text: `tänavat „${rec.street}” pole Waze'is – nimeta segment` };
       }
       const city = findCity(rec, nearby);
       if (city.error) return { color: 'red', action: 'none', text: city.error };
       if (!nearest) return { color: 'red', action: 'none', text: 'lähedal pole sõidetavat teed' };
-      const streetName = anywhere.names.find(n => normStreet(n) === want);
+      const streetName = anywhere.names[0];        // the road's main name, also when ADS matched an alternative
       return {
         color: 'yellow', action: 'rpp', city: city.name, cityObj: city.city, streetName, entry: entryPoint(nearest.near, p), target: nearest.near.point,
         text: `RPP: lähim tee on ${nearest.names[0] || 'nimetu'} (${Math.round(nearest.near.dist)} m), mitte ${rec.street}`
@@ -753,6 +769,8 @@
         setProgress(cur.rec.adr_id, 'added');
         if (d.action === 'hn') {
           render('Majanumber lisatud.');
+          // In auto mode that stops at green, a confirmed green addition continues the run.
+          if (S.settings.mode === 'auto' && S.settings.autoStopGreen && d.color === 'green') return runAuto();
           return show(nextIndex(S.pos));
         }
         if (d.action === 'move') { render('Nihutatud – kontrolli ja vajuta Järgmine.'); return null; }
@@ -848,6 +866,7 @@
         if (!d) break;
         if (d.action === 'none' || d.action === 'held') continue;     // nothing to add; keep going
         if (d.color !== 'green') { render('Peatatud: see aadress vajab sind.'); break; }
+        if (S.settings.autoStopGreen) { render('Peatatud: vaata üle ja vajuta Lisa – töö jätkub ise.'); break; }
         apply(S.current.rec, d);
         S.current.applied = true;
         setProgress(S.current.rec.adr_id, 'added');
@@ -1008,6 +1027,7 @@
             placeholder="https://raw.githubusercontent.com/kasutaja/repo/main/data/"></wz-text-input>
           <wz-text-input data-k="offsetEast" type="number" step="0.5" label="Uue majanumbri ja koha nihe idasse (m)" value="${esc(S.settings.offsetEast)}"></wz-text-input>
           <wz-text-input data-k="offsetNorth" type="number" step="0.5" label="…ja põhja (m)" value="${esc(S.settings.offsetNorth)}"></wz-text-input>
+          <wz-toggle-switch data-k="autoStopGreen"${S.settings.autoStopGreen ? ' checked' : ''}>Automaatne peatub ka rohelistel (Lisa jätkab ise)</wz-toggle-switch>
           <wz-toggle-switch data-k="offerMoves"${S.settings.offerMoves ? ' checked' : ''}>Paku olemasolevate RPP-de ja kohtade nihutamist (alati kinnitusega)</wz-toggle-switch>
           <div class="eea-btnrow">${btn('saveSettings', 'Salvesta', 'checkmark', 'primary')}${btn('resetSettlement', 'Lähtesta selle asula edenemine', 'undo', 'text')}</div>
         </details>
@@ -1064,6 +1084,7 @@
       S.settings.offsetEast = parseFloat(val('offsetEast')) || 0;
       S.settings.offsetNorth = parseFloat(val('offsetNorth')) || 0;
       S.settings.offerMoves = !!(pane.querySelector('[data-k="offerMoves"]') || {}).checked;
+      S.settings.autoStopGreen = !!(pane.querySelector('[data-k="autoStopGreen"]') || {}).checked;
       save('settings', S.settings);
       await loadIndex();
     } else if (act === 'resetSettlement') {
