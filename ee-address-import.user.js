@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         EE aadressid
 // @namespace    ee-waze-aadressid
-// @version      0.8.2
+// @version      0.8.3
 // @description  Eesti hooneaadresside lisamine WME-sse: majanumbrid, RPP-d ja kohad
 // @match        https://www.waze.com/*editor*
 // @match        https://beta.waze.com/*editor*
@@ -579,8 +579,9 @@
     }
     const { fixes, fix } = placeFixes(found, rec, nearby);
     if (fixes.length) {
+      // Green: name, lock level, Google link and address are safe to fix without asking.
       return {
-        color: 'yellow', action: 'tidy', existing: found, fix,
+        color: 'green', action: 'tidy', existing: found, fix,
         target: found.coords || null,
         text: `${found.text}; korrasta: ${fixes.join(', ')}`,
       };
@@ -1134,9 +1135,10 @@
         if (d.action === 'move') { render('Nihutatud – kontrolli ja vajuta Järgmine.'); return null; }
         if (d.action === 'fixStreet') { render('Tänav parandatud – kontrolli ja vajuta Järgmine.'); return null; }
         if (S.settings.mode === 'auto' && S.settings.autoStopGreen && d.color === 'green') {
-          render('Lisatud.');
+          render(d.action === 'tidy' ? 'Korrastatud.' : 'Lisatud.');
           return runAuto();
         }
+        if (d.action === 'tidy') { render('Korrastatud.'); return show(nextIndex(S.pos)); }
         render('Lisatud – kontrolli ja vajuta Järgmine.');
       } catch (e) {
         render(`Viga: ${e.message || e}`);
