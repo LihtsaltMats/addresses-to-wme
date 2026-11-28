@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         EE aadressid
 // @namespace    ee-waze-aadressid
-// @version      0.4.0
+// @version      0.4.3
 // @description  Eesti hooneaadresside lisamine WME-sse: majanumbrid, RPP-d ja kohad
 // @match        https://www.waze.com/*editor*
 // @match        https://beta.waze.com/*editor*
@@ -33,6 +33,7 @@
     nearRadius: 200,        // m: segments considered around an address
     venueRadius: 60,        // m: existing places checked around an address
     sameNumberRadius: 40,   // m: a place with the same number this close counts as found, whatever its street
+    partRadius: 100,        // m: a non-residential part ("6c/7") is covered by its group's place this close
     nudgeMin: 2,            // m: an existing RPP/venue further than this from its spot may be moved (if allowed)
     nudgeMax: 30,           // m: ...but only if it is closer than this
     navKeep: 3,             // m: an existing arrival point this close to the proposed one is kept
@@ -50,8 +51,10 @@
 
   // Road types used to find the nearest road: no freeways or ramps.
   const NEAREST_ROAD_TYPES = new Set([1, 2, 6, 7, 8, 17, 20, 22]);
-  // Road types that can carry an address's street name.
-  const STREET_ROAD_TYPES = new Set([1, 2, 3, 4, 6, 7, 8, 17, 20, 22]);
+  // Road types that can carry an address's street name, walking paths included: a pedestrian
+  // street such as Hariduse in Viljandi is the address's own street.
+  const WALK_ROAD_TYPES = new Set([5, 9, 10]);
+  const STREET_ROAD_TYPES = new Set([1, 2, 3, 4, 6, 7, 8, 17, 20, 22, ...WALK_ROAD_TYPES]);
 
   // WME's own palette (safe, cautious, alarming); purple for "street missing".
   const COLORS = { green: '#1bab50', yellow: '#e37400', red: '#e42828', held: '#7a5cc7', grey: '#90959c' };
@@ -340,8 +343,24 @@
    * Returns {exact, text, kind: 'venue'|'hn', id, dist}. exact = same number and street (or
    * same place name); not exact = same number close by but another or no street.
    */
+  /** "6c/7" -> "6c"; null when the number has no part after a slash. */
+  function baseNumber(h) {
+    const m = /^([^/]+)\/.+$/.exec(h || '');
+    return m ? m[1] : null;
+  }
+
+  /** Does a Waze number stand for this part's group: the base number ("6c") or another part ("6c/1")? */
+  function coversPart(number, base) {
+    const n = normNum(number), b = normNum(base);
+    return n === b || n.startsWith(b + '/');
+  }
+
   async function findExisting(rec, p, streetSegs) {
     let loose = null;
+    // Non-residential parts of one group, such as a row of garage boxes 6c/1 … 6c/7, need no
+    // address each once the group has one: the base number or another part on the same street.
+    const base = rec.kind === 'street' && rec.obj_type === 'ME' ? baseNumber(rec.house) : null;
+    let covered = null;
     for (const v of sdk.DataModel.Venues.getAll()) {
       const c = geomPoint(v.geometry);
       if (!c) continue;
@@ -360,7 +379,12 @@
         if (street && (street === normStreet(rec.short) || street === normStreet(rec.place))) {
           return hit(true, `koht „${rec.short}” on juba olemas (vanem kuju)`);
         }
-      } else if (a && normNum(a.houseNumber) === normNum(rec.house)) {
+      } else if (base && !covered && a && a.houseNumber && dist <= CFG.partRadius
+                 && street === normStreet(rec.street) && coversPart(a.houseNumber, base)) {
+        covered = { exact: true, covered: true, kind: 'venue', id: v.id, dist, canMove: false,
+          text: `kuulub aadressi ${rec.street} ${base} alla (${rec.street} ${a.houseNumber} on olemas) – eraldi pole vaja` };
+      }
+      if (rec.kind === 'street' && a && normNum(a.houseNumber) === normNum(rec.house)) {
         if (street === normStreet(rec.street)) return hit(true, `koht aadressiga ${rec.short} on juba olemas`);
         if (dist <= CFG.sameNumberRadius && !loose) {
           loose = hit(false, `numbriga ${rec.house} koht on juba ${Math.round(dist)} m kaugusel`
@@ -377,9 +401,14 @@
           const dist = h.geometry ? distance(p, h.geometry.coordinates) : 0;
           return { exact: true, text: `majanumber ${rec.house} on juba tänaval`, kind: 'hn', id: h.id, dist, canMove: false };
         }
+        const part = base && !covered && hns.find(x => coversPart(x.number, base));
+        if (part) {
+          covered = { exact: true, covered: true, kind: 'hn', id: part.id, dist: 0, canMove: false,
+            text: `kuulub aadressi ${rec.street} ${base} alla (majanumber ${part.number} on olemas) – eraldi pole vaja` };
+        }
       } catch (e) { /* no house numbers loaded */ }
     }
-    return loose;
+    return covered || loose;
   }
 
   /**
@@ -390,6 +419,7 @@
    */
   function existingDecision(found, rec, p, nearest) {
     if (!found.exact) return { color: 'red', action: 'none', text: found.text };
+    if (found.covered) return { color: 'red', action: 'none', text: found.text, status: 'exists' };
     const spot = placeSpot(p);
     const off = found.coords ? distance(spot, found.coords) : 0;
     if (S.settings.offerMoves && found.canMove && off > CFG.nudgeMin && found.dist <= CFG.nudgeMax) {
@@ -435,18 +465,19 @@
       }
       if (found) return existingDecision(found, rec, p, nearest);
 
-      if (nearest && !nearest.names.some(n => normStreet(n) === want)) {
-        logMismatch(rec, roads.slice(0, 3).flatMap(s => s.names));
-      }
       const ownNearest = own[0] || null;
       if (ownNearest && (!nearest || ownNearest.near.dist <= nearest.near.dist + CFG.sameRoadSlack)) {
         const far = ownNearest.near.dist > CFG.farHouseNumber;
+        const walk = WALK_ROAD_TYPES.has(ownNearest.seg.roadType);
         return {
-          color: far ? 'yellow' : 'green', action: 'hn', segmentId: ownNearest.seg.id,
+          color: far || walk ? 'yellow' : 'green', action: 'hn', segmentId: ownNearest.seg.id,
           target: ownNearest.near.point,
           text: `majanumber ${rec.house} tänavale ${ownNearest.names[0]} (${Math.round(ownNearest.near.dist)} m)`
-            + (far ? ' – kaugel, kontrolli' : ''),
+            + (walk ? ' – jalgtee, kontrolli' : '') + (far ? ' – kaugel, kontrolli' : ''),
         };
+      }
+      if (nearest && !nearest.names.some(n => normStreet(n) === want)) {
+        logMismatch(rec, roads.slice(0, 3).flatMap(s => s.names));
       }
       // Is the street on any loaded segment, even far away?
       const anywhere = ownNearest || segmentsAround(p, 0).find(s => s.names.some(n => normStreet(n) === want));
@@ -733,6 +764,14 @@
     return show(nextIndex(S.pos));
   }
 
+  /** Back to the current address after scrolling away; nothing is checked again. */
+  function jumpToCurrent() {
+    const cur = S.current;
+    if (!cur) return;
+    sdk.Map.setMapCenter({ lonLat: { lon: cur.rec.lon, lat: cur.rec.lat }, zoomLevel: CFG.zoom });
+    drawCurrent(cur.rec, cur.decision);
+  }
+
   /** You know this address is already in Waze. */
   function markExists() {
     if (S.current) setProgress(S.current.rec.adr_id, 'exists');
@@ -947,7 +986,7 @@
         </div>
         <wz-radio-group class="eea-modes" layout="vertical">${radio('off', 'Käsitsi')}${radio('view', 'Rohelised vaates')}${radio('auto', 'Automaatne')}</wz-radio-group>
         <div class="eea-card eea-${color}">
-          ${cur ? `<div class="eea-addr">${icon(STATUS_ICON[color] || 'info')} ${esc(cur.rec.short)}</div>
+          ${cur ? `<div class="eea-addr eea-jump" data-a="jump" title="Näita kaardil">${icon(STATUS_ICON[color] || 'info')} ${esc(cur.rec.short)} ${icon('current-location')}</div>
                    <div class="eea-sub">${esc(cur.rec.settlement || '')} · ${cur.rec.kind === 'street' ? 'tänavaaadress' : 'kohanimi'}${cur.rec.pending ? ' · ootel' : ''}</div>
                    <div class="eea-dec">${d ? esc(d.text) : 'Kontrollin…'}</div>`
                 : '<div class="eea-sub">Vali asula, vajuta Laadi ja siis Järgmine.</div>'}
@@ -1000,6 +1039,7 @@
     } else if (act === 'go') go();
     else if (act === 'skip') skip();
     else if (act === 'exists') markExists();
+    else if (act === 'jump') jumpToCurrent();
     else if (act === 'back') back();
     else if (act === 'accept') acceptGreenInView();
     else if (act === 'area') nextArea();
@@ -1070,6 +1110,9 @@
     .eea-red .eea-addr .w-icon { color: var(--alarming); }
     .eea-held .eea-addr .w-icon { color: #7a5cc7; }
     .eea-addr { font-weight: 600; font-size: 14px; }
+    .eea-jump { cursor: pointer; }
+    .eea-jump:hover { color: var(--primary_variant); }
+    .eea-jump .w-icon-current-location { color: var(--leading_icon); font-size: 14px; }
     .eea-sub { color: var(--content_p3); font-size: 12px; margin-top: 2px; }
     .eea-dec { margin-top: 6px; color: var(--content_p1); }
     .eea-buttons, .eea-btnrow { display: flex; flex-wrap: wrap; gap: 6px; }
@@ -1110,6 +1153,7 @@
     trackDataArrivals();
     shortcut('go', 'lisa / järgmine', 'A+g', () => go());
     shortcut('exists', 'on olemas', 'A+e', () => markExists());
+    shortcut('jump', 'näita aadressi kaardil', 'A+j', () => jumpToCurrent());
     shortcut('skip', 'jäta vahele', 'A+x', () => skip());
     shortcut('back', 'tagasi', 'A+b', () => back());
     shortcut('accept', 'lisa rohelised vaates', 'A+v', () => acceptGreenInView());
