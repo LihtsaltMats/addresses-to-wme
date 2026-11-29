@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         EE aadressid
 // @namespace    ee-waze-aadressid
-// @version      0.9.0
+// @version      0.9.1
 // @description  Eesti hooneaadresside lisamine WME-sse: majanumbrid, RPP-d ja kohad
 // @match        https://www.waze.com/*editor*
 // @match        https://beta.waze.com/*editor*
@@ -345,6 +345,12 @@
     return (s || '').normalize('NFC').toLowerCase().replace(/ maakond$/, '').replace(/maa$/, '').trim();
   }
 
+  /** Has this settlement already had an address added or found in Waze (now or in earlier sessions)? */
+  function settlementBegun(rec) {
+    return S.queue.some(r => r.settlement === rec.settlement && r.county === rec.county
+      && ['done', 'added', 'exists'].includes(S.progress[r.adr_id]));
+  }
+
   /** The ADS settlement as a Waze city name: without the type word; Tallinn for its districts. */
   function cityNameFor(rec) {
     const s = rec.settlement || '';
@@ -382,8 +388,11 @@
       if (any) countryId = any.countryId;
     } catch (e) { /* not loaded */ }
     const name = cityNameFor(rec);
-    return { name, city: { stateId, countryId: countryId == null ? 67 : countryId }, created: true,
-      note: `linna „${name}” ei leitud – lisatakse` };
+    const cityObj = { stateId, countryId: countryId == null ? 67 : countryId };
+    // Once work in this settlement has begun (an address added, or found already in Waze), the
+    // city exists: WME just hasn't loaded it here. Only the first address needs a look.
+    if (settlementBegun(rec)) return { name, city: cityObj };
+    return { name, city: cityObj, created: true, note: `linna „${name}” ei leitud – lisatakse` };
   }
 
   /**
