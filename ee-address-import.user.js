@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         EE aadressid
 // @namespace    ee-waze-aadressid
-// @version      0.9.5
+// @version      0.9.6
 // @description  Eesti hooneaadresside lisamine WME-sse: majanumbrid, RPP-d ja kohad
 // @match        https://www.waze.com/*editor*
 // @match        https://beta.waze.com/*editor*
@@ -1421,6 +1421,27 @@
     return null;
   }
 
+  /**
+   * Next address for auto mode. A street is always finished in its order (odd numbers up, then
+   * even back down) before another one starts. Which street comes next: one with an address in
+   * view, the first of them alphabetically; otherwise the next street in the list. A street is
+   * always started from its first open address, also when only a later one is in view.
+   */
+  function nextAutoIndex(open) {
+    const key = r => (r.kind === 'street' ? `s|${r.street}` : `p|${r.adr_id}`);
+    const cur = S.current && S.current.rec;
+    if (cur && cur.kind === 'street') {
+      const k = key(cur);
+      const same = S.queue.findIndex(r => open(r) && key(r) === k);
+      if (same >= 0) return same;
+    }
+    let i = S.queue.findIndex(r => open(r) && inView(r));
+    if (i < 0) i = S.queue.findIndex(open);
+    if (i < 0) return -1;
+    const k = key(S.queue[i]);
+    return S.queue.findIndex(r => open(r) && key(r) === k);
+  }
+
   /** Auto mode: green addresses one after another, area by area. */
   async function runAuto() {
     if (S.running) return;
@@ -1433,8 +1454,7 @@
       while (!S.stop) {
         if (saveLimitReached()) { render('Peatatud: salvesta (100 muudatust).'); break; }
         // Addresses already in view first (alphabetical among them), then the next one in the list.
-        let i = S.queue.findIndex(r => open(r) && inView(r));
-        if (i < 0) i = S.queue.findIndex(open);
+        const i = nextAutoIndex(open);
         if (i < 0) {
           S.current = null;
           try { sdk.Map.removeAllFeaturesFromLayer({ layerName: LAYER }); } catch (e) { /* ignore */ }
@@ -1841,7 +1861,7 @@
 
   // For tests outside WME.
   if (typeof module !== 'undefined') {
-    module.exports = { rememberCity, noteLinkReview, inView, flushProgress, chooseGoogleMatch, linkText, logEvent, logDecision, refreshCurrent, dataQuiet, _dataArrived: () => noteDataArrival(null), apply, placeSpot, entryPoint, normStreet, normCity, normCounty, wantedCity, nearestOnLine, orderQueue, houseKey, evaluate,
+    module.exports = { nextAutoIndex, rememberCity, noteLinkReview, inView, flushProgress, chooseGoogleMatch, linkText, logEvent, logDecision, refreshCurrent, dataQuiet, _dataArrived: () => noteDataArrival(null), apply, placeSpot, entryPoint, normStreet, normCity, normCounty, wantedCity, nearestOnLine, orderQueue, houseKey, evaluate,
       loadProgress, onSaved, setProgress, _setSdk: s => { sdk = s; }, _state: S };
   }
 })();
