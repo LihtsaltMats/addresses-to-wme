@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         EE aadressid
 // @namespace    ee-waze-aadressid
-// @version      0.9.4
+// @version      0.9.5
 // @description  Eesti hooneaadresside lisamine WME-sse: majanumbrid, RPP-d ja kohad
 // @match        https://www.waze.com/*editor*
 // @match        https://beta.waze.com/*editor*
@@ -776,13 +776,17 @@
       if (!nearest && !force) return { color: 'red', action: 'none', text: 'lähedal pole sõidetavat teed', noRoad: true };
       // The road's main name, also when ADS matched an alternative; without such a road, the ADS name.
       const streetName = anywhere ? anywhere.names[0] : (rec.street || '').replace(/ tn$/, '');
+      // Green (added automatically) like a venue: the street exists in Waze, a drivable road for
+      // the arrival point is within 50 m, and the city is certain. Otherwise it waits for you.
+      const rppAuto = !force && anywhere && nearest && nearest.near.dist <= CFG.venueAutoMax && !city.note;
       return {
-        color: 'yellow', action: 'rpp', city: city.name, cityObj: city.city, streetName,
+        color: rppAuto ? 'green' : 'yellow', action: 'rpp', city: city.name, cityObj: city.city, streetName,
         entry: nearest ? entryPoint(nearest.near, p) : null, target: nearest ? nearest.near.point : null,
         // You can choose a house number on the address's own street instead.
         hnAlt: anywhere ? { segmentId: anywhere.seg.id, street: streetName, dist: Math.round(anywhere.near.dist) } : null,
         text: (nearest ? `RPP: lähim tee on ${nearest.names[0] || 'nimetu'} (${Math.round(nearest.near.dist)} m), mitte ${rec.street}`
           : `RPP tänavale ${streetName}, teed pole lähedal`)
+          + (nearest && nearest.near.dist > CFG.venueAutoMax ? ' – tee on kaugel, kas lisada juurdesõidutee?' : '')
           + (city.note ? `; ${city.note}` : ''),
       };
     }
