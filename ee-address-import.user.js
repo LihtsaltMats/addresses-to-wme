@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         EE aadressid
 // @namespace    ee-waze-aadressid
-// @version      0.9.1
+// @version      0.9.4
 // @description  Eesti hooneaadresside lisamine WME-sse: majanumbrid, RPP-d ja kohad
 // @match        https://www.waze.com/*editor*
 // @match        https://beta.waze.com/*editor*
@@ -263,6 +263,8 @@
     progressKey: null,
     mismatches: load('mismatches', []),   // {adr_id, address, ads, waze: []}
     missing: load('missing', {}),         // "settlement|street" -> [adr_id]
+    cityMemo: load('cityMemo', {}),       // "county|municipality|settlement" -> Waze city name in use
+    linkReview: load('linkReview', []),   // venues whose Google link needs a look (unclear, bus stop nearby)
     index: null,
     queue: [],
     pos: -1,
@@ -365,19 +367,39 @@
    * The first such address is yellow; once added, the city is loaded for the rest.
    * A name used by several settlements in the county is never guessed.
    */
+  const settlementKey = rec => `${rec.county}|${rec.municipality}|${rec.settlement}`;
+
+  /**
+   * Remembers which Waze city this settlement uses, from an address added or found in Waze.
+   * Later addresses in the settlement then use it without asking, even when several same-named
+   * cities are loaded or the city isn't loaded at all.
+   */
+  function rememberCity(rec, d) {
+    if (!rec || !d) return;
+    let name = d.city || (d.existing && d.existing.cityName) || null;
+    if (!name && d.segmentId) {
+      try { const a = sdk.DataModel.Segments.getAddress({ segmentId: d.segmentId }); name = a && a.city && a.city.name; }
+      catch (e) { /* not loaded */ }
+    }
+    if (!name || normCity(name) !== wantedCity(rec)) return;
+    const key = settlementKey(rec);
+    if (S.cityMemo[key] === name) return;
+    S.cityMemo[key] = name;
+    save('cityMemo', S.cityMemo);
+  }
+
   function missingCity(rec, want, force = false) {
+    const memo = S.cityMemo[settlementKey(rec)];
     const counties = S.index && S.index.counties;
     const munis = counties && counties[rec.county];
-    if (!munis) return { error: `asulat „${rec.settlement}” pole Waze'is` };
+    if (!munis && !memo) return { error: `asulat „${rec.settlement}” pole Waze'is` };
     let sameName = 0;
-    for (const m of Object.values(munis)) {
+    for (const m of Object.values(munis || {})) {
       for (const name of Object.keys(m.settlements || {})) {
         if (normCity(name) === want) sameName++;
       }
     }
-    if (sameName > 1 && !force) {
-      return { error: `asulat „${rec.settlement}” pole Waze'is ja maakonnas on ${sameName} sama nimega asulat – lisa linn käsitsi` };
-    }
+    const ambiguous = sameName > 1 && !memo;
     let stateId = null, countryId = null;
     try {
       const st = sdk.DataModel.States.getAll().find(x => x.name && normCounty(x.name) === normCounty(rec.county));
@@ -387,10 +409,17 @@
       const any = sdk.DataModel.Cities.getAll().find(c => c.countryId != null);
       if (any) countryId = any.countryId;
     } catch (e) { /* not loaded */ }
-    const name = cityNameFor(rec);
     const cityObj = { stateId, countryId: countryId == null ? 67 : countryId };
+    if (memo) return { name: memo, city: cityObj };   // the city this settlement already uses
+    const name = cityNameFor(rec);
     // Once work in this settlement has begun (an address added, or found already in Waze), the
     // city exists: WME just hasn't loaded it here. Only the first address needs a look.
+    if (ambiguous) {
+      // Several settlements of that name in the county and the Waze city isn't loaded here: the
+      // name may need a parish in brackets. Not an error; the first address shows it for a look.
+      return { name, city: cityObj, created: true,
+        note: `linna „${name}” ei leitud, maakonnas on ${sameName} sama nimega asulat – kontrolli linna` };
+    }
     if (settlementBegun(rec)) return { name, city: cityObj };
     return { name, city: cityObj, created: true, note: `linna „${name}” ei leitud – lisatakse` };
   }
@@ -416,6 +445,9 @@
       return !st || !st.name || normCounty(st.name) === county;
     });
     if (!matches.length) return missingCity(rec, want, force);
+    const memo = S.cityMemo[settlementKey(rec)];
+    const remembered = memo && matches.find(c => c.name === memo);
+    if (remembered) return { name: remembered.name, city: remembered };
     for (const s of nearby) {
       const hit = matches.find(c => c.name === s.city);
       if (hit) return { name: hit.name, city: hit };
@@ -426,16 +458,14 @@
       .filter(c => c.geometry && c.geometry.coordinates)
       .map(c => ({ c, d: distance(p, c.geometry.coordinates) }))
       .sort((a, b) => a.d - b.d);
-    if (byDistance.length && byDistance[0].d < 10000 && (byDistance.length === 1 || byDistance[1].d > 2 * byDistance[0].d)) {
-      return { name: byDistance[0].c.name, city: byDistance[0].c, note: `${matches.length} sama nimega linna, valitud lähim – kontrolli` };
-    }
-    const base = matches[0].name.replace(/\s*\(.*\)\s*$/, '');
-    if (force) {
-      const pick = byDistance.length ? byDistance[0].c : matches[0];
-      return { name: pick.name, city: pick, note: `${matches.length} sama nimega linna, valitud ${pick.name} – kontrolli` };
-    }
-    return { error: `${matches.length} Waze'i linna nimega „${base}” – vali linn käsitsi` };
+    // Several same-named cities and no clue from roads or memory: take the nearest one (or the
+    // first) and carry on. The choice is remembered for the rest of the settlement.
+    const pick = byDistance.length ? byDistance[0].c : matches[0];
+    return { name: pick.name, city: pick };
   }
+
+  /** "Jaagu talu" / "JAAGU Talu" for the place name "Jaagu". */
+  const isTaluName = (name, short) => normStreet(name) === normStreet(`${short} talu`);
 
   const normNum = h => (h || '').toLowerCase().replace(/\s+/g, '');
 
@@ -493,12 +523,17 @@
       // address is, also when a venue later becomes a house with a number. Area places stay.
       const hit = (exact, text) => ({ exact, text, kind: 'venue', id: v.id, dist, coords: c,
         canMove: v.geometry.type === 'Point', navigationPoints: v.navigationPoints || [],
-        name: v.name || '', images: (v.images || []).length, lockRank: v.lockRank, links: (v.externalProviderIds || []).length, residential: !!v.isResidential,
+        name: v.name || '', categories: v.categories || [], images: (v.images || []).length, lockRank: v.lockRank, links: (v.externalProviderIds || []).length, residential: !!v.isResidential,
         cityName: a && a.city && a.city.name, streetName: a && a.street && a.street.name });
       const street = a && a.street && a.street.name ? normStreet(a.street.name) : '';
       if (rec.kind === 'place') {
         if (dist > CFG.venueRadius || isNature(v)) continue;
         if (normStreet(v.name) === normStreet(rec.short)) return hit(true, `koht „${v.name}” on juba olemas`);
+        // "Jaagu talu" (any case) is the farm "Jaagu" too, when it is an OTHER or FARM place.
+        const cats = v.categories || [];
+        if (isTaluName(v.name, rec.short) && (cats.includes('OTHER') || cats.includes('FARM'))) {
+          return hit(true, `koht „${v.name}” on juba olemas`);
+        }
         // The old import script sometimes stored a place name as the street of an RPP.
         if (street && (street === normStreet(rec.short) || street === normStreet(rec.place))) {
           return hit(true, `koht „${rec.short}” on juba olemas (vanem kuju)`);
@@ -568,7 +603,9 @@
     const fixes = [], fix = {};
     if (found.kind !== 'venue' || !found.canMove) return { fixes, fix };
     const named = !found.residential && rec.kind === 'place';
-    if (named && found.name !== rec.short) { fixes.push(`nimi „${rec.short}”`); fix.name = rec.short; }
+    // The name should be the ADS name; " talu" is removed from an OTHER place but kept on a FARM.
+    const farmTalu = (found.categories || []).includes('FARM') && isTaluName(found.name, rec.short);
+    if (named && !farmTalu && found.name !== rec.short) { fixes.push(`nimi „${rec.short}”`); fix.name = rec.short; }
     if (lockWrong(found)) { fixes.push('lukk L2'); fix.lock = true; }
     // The arrival point is worked out from where the place actually is, not from the ADS point:
     // an old place can stand on the other side of the road from its address point.
@@ -936,6 +973,16 @@
     });
   }
 
+  /** Keeps venues whose Google link needs a look: not linked, or a same-named bus stop nearby. */
+  function noteLinkReview(rec, m) {
+    if (!rec || (m.pick && !m.transit.length)) return;
+    S.linkReview = S.linkReview.filter(e => e.adr_id !== rec.adr_id);
+    S.linkReview.push({ adr_id: rec.adr_id, short: rec.short, settlement: rec.settlement, lon: rec.lon, lat: rec.lat,
+      text: linkText(m), linked: !!m.pick });
+    if (S.linkReview.length > 300) S.linkReview.splice(0, S.linkReview.length - 300);
+    save('linkReview', S.linkReview);
+  }
+
   function linkText(m) {
     const t = m.transit.map(c => `bussipeatus (${Math.round(c.dist)} m)`);
     const also = t.length ? `; lähedal ka ${t.join(', ')}` : '';
@@ -948,7 +995,7 @@
    * Returns a short text for the history, or null when the search couldn't be used.
    * With leaveOpen, an unclear search stays open with the name typed in.
    */
-  async function linkGoogle(venueId, name, p, leaveOpen) {
+  async function linkGoogle(venueId, name, p, leaveOpen, rec) {
     try {
       sdk.Editing.setSelection({ selection: { ids: [String(venueId)], objectType: 'venue' } });
       const addButton = await waitFor(() => document.querySelector('.external-providers-control wz-button.external-provider-add-new')
@@ -982,6 +1029,7 @@
         field.value = '';
         field.dispatchEvent(new Event('input', { bubbles: true, composed: true }));
       }
+      noteLinkReview(rec, m);
       return linkText(m);
     } catch (e) {
       console.warn(SCRIPT_NAME, 'Google link failed', e);
@@ -1173,7 +1221,7 @@
       d = await evaluate(rec);
     }
     S.current.decision = d;
-    if (d.status === 'exists') setProgress(rec.adr_id, 'exists');
+    if (d.status === 'exists') { setProgress(rec.adr_id, 'exists'); rememberCity(rec, d); }
     if (d.action === 'held') holdForStreet(rec);
     drawCurrent(rec, d);
     render('');
@@ -1242,9 +1290,10 @@
    *  Returns the history text. */
   async function applyAndLink(rec, d, auto) {
     const id = apply(rec, d, { auto });
+    rememberCity(rec, d);
     const needsLink = (d.action === 'venue') || (d.action === 'tidy' && d.fix.google);
     if (!needsLink || !id) return d.text;
-    const link = await linkGoogle(id, rec.short, [rec.lon, rec.lat], !auto);
+    const link = await linkGoogle(id, rec.short, [rec.lon, rec.lat], !auto, rec);
     if (auto) { try { sdk.Editing.clearSelection(); } catch (e) { /* ignore */ } }
     return link ? `${d.text}; ${link}` : d.text;
   }
@@ -1346,7 +1395,7 @@
         if (!pending(rec) || !inView(rec)) continue;
         if (saveLimitReached()) { render('Salvesta enne jätkamist (100 muudatust).'); break; }
         const d = await evaluate(rec);
-        if (d.status === 'exists') { setProgress(rec.adr_id, 'exists'); logDecision(rec, d); continue; }
+        if (d.status === 'exists') { setProgress(rec.adr_id, 'exists'); rememberCity(rec, d); logDecision(rec, d); continue; }
         if (d.action === 'held') { holdForStreet(rec); logDecision(rec, d); continue; }
         if (d.color !== 'green') { logEvent(rec, d.color, `jäi sulle: ${d.text}`); continue; }
         try { const text = await applyAndLink(rec, d, true); setProgress(rec.adr_id, 'added'); logEvent(rec, 'green', text); added++; }
@@ -1553,6 +1602,10 @@
           ${missing.map(([k, ids]) => `<div class="eea-item eea-link" data-street="${esc(k)}">${icon('location')} ${esc(k.replace('|', ': '))} – ${ids.length}</div>`).join('') || '<div class="eea-sub">Pole.</div>'}
           ${missing.length ? `<div class="eea-btnrow">${btn('recheck', 'Kontrolli uuesti', 'recheck')}</div>` : ''}
         </details>
+        <details><summary>${icon('location')} Google lingid üle vaadata (${S.linkReview.length})</summary>
+          ${S.linkReview.slice().reverse().map(e => `<div class="eea-item eea-link" data-review="${e.adr_id}" data-lon="${e.lon}" data-lat="${e.lat}">${icon(e.linked ? 'checkmark' : 'alert-warning')} <b>${esc(e.short)}</b> (${esc(e.settlement || '')}) – ${esc(e.text)}</div>`).join('') || '<div class="eea-sub">Pole.</div>'}
+          ${S.linkReview.length ? `<div class="eea-btnrow">${btn('clearReview', 'Tühjenda', 'trash', 'text')}</div>` : ''}
+        </details>
         <details><summary>${icon('info')} Nimede erinevused (${S.mismatches.length})</summary>
           ${S.mismatches.slice(-30).reverse().map(m => `<div class="eea-item">${esc(m.ads)} ↔ ${esc(m.waze.join(', ') || '–')}</div>`).join('')}
           ${S.mismatches.length ? `<div class="eea-btnrow">${btn('copy', 'Kopeeri kõik', 'copy')}${btn('clearlog', 'Tühjenda', 'trash', 'text')}</div>` : ''}
@@ -1584,6 +1637,15 @@
   async function onClick(ev) {
     const a = ev.target.closest('[data-a]');
     const street = ev.target.closest('[data-street]');
+    const review = ev.target.closest('[data-review]');
+    if (review) {
+      // Go to the venue; remove it from the list once you have looked at it (click again later = gone).
+      sdk.Map.setMapCenter({ lonLat: { lon: Number(review.dataset.lon), lat: Number(review.dataset.lat) }, zoomLevel: CFG.zoom });
+      S.linkReview = S.linkReview.filter(e => String(e.adr_id) !== review.dataset.review);
+      save('linkReview', S.linkReview);
+      render('Koht kaardil – kontrolli Google linki.');
+      return;
+    }
     const logged = ev.target.closest('[data-log]');
     if (logged) {
       // Show that address on the map with its current card.
@@ -1624,6 +1686,10 @@
     } else if (act === 'copy') {
       const text = S.mismatches.map(m => `${m.address}\t${m.ads}\t${m.waze.join(', ')}`).join('\n');
       navigator.clipboard.writeText(text).then(() => render('Kopeeritud.'));
+    } else if (act === 'clearReview') {
+      S.linkReview = [];
+      save('linkReview', S.linkReview);
+      render();
     } else if (act === 'clearlog') {
       S.mismatches = [];
       save('mismatches', S.mismatches);
@@ -1771,7 +1837,7 @@
 
   // For tests outside WME.
   if (typeof module !== 'undefined') {
-    module.exports = { inView, flushProgress, chooseGoogleMatch, linkText, logEvent, logDecision, refreshCurrent, dataQuiet, _dataArrived: () => noteDataArrival(null), apply, placeSpot, entryPoint, normStreet, normCity, normCounty, wantedCity, nearestOnLine, orderQueue, houseKey, evaluate,
+    module.exports = { rememberCity, noteLinkReview, inView, flushProgress, chooseGoogleMatch, linkText, logEvent, logDecision, refreshCurrent, dataQuiet, _dataArrived: () => noteDataArrival(null), apply, placeSpot, entryPoint, normStreet, normCity, normCounty, wantedCity, nearestOnLine, orderQueue, houseKey, evaluate,
       loadProgress, onSaved, setProgress, _setSdk: s => { sdk = s; }, _state: S };
   }
 })();
