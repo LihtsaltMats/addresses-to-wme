@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         EE aadressid
 // @namespace    ee-waze-aadressid
-// @version      0.9.8
+// @version      0.9.9
 // @description  Eesti hooneaadresside lisamine WME-sse: majanumbrid, RPP-d ja kohad
 // @match        https://www.waze.com/*editor*
 // @match        https://beta.waze.com/*editor*
@@ -865,16 +865,44 @@
   // ------------------------------------------------------------------ edits
 
   /** Address data for a place. WME needs the state (county) and country with a city name. */
-  function placeAddress(d, extra) {
-    const c = d.cityObj || {};
-    let stateId = c.stateId;
+  const ESTONIA_COUNTRY_ID = 67;
+
+  /**
+   * Address data for a place. WME needs the state (county) and the country with a city name, so
+   * both are always filled: from the city itself, else a loaded city of that name, else the
+   * address's county and Estonia.
+   */
+  function placeAddress(d, extra, rec) {
+    let c = d.cityObj || null;
+    if ((!c || c.stateId == null || c.countryId == null) && d.city) {
+      try {
+        const loaded = sdk.DataModel.Cities.getAll().find(x => x.name === d.city
+          && (!rec || x.stateId == null || stateIdFor(rec) == null || x.stateId === stateIdFor(rec)));
+        if (loaded) c = { ...loaded, ...(c || {}), stateId: (c && c.stateId) ?? loaded.stateId, countryId: (c && c.countryId) ?? loaded.countryId };
+      } catch (e) { /* not loaded */ }
+    }
+    c = c || {};
+    let stateId = c.stateId ?? (rec ? stateIdFor(rec) : null);
     if (stateId == null) {
       try { const st = sdk.DataModel.States.getTopState(); stateId = st && st.id; } catch (e) { /* none */ }
     }
+    let countryId = c.countryId;
+    if (countryId == null) {
+      try { const any = sdk.DataModel.Cities.getAll().find(x => x.countryId != null); countryId = any && any.countryId; }
+      catch (e) { /* none */ }
+    }
     const a = { cityName: d.city, ...extra };
     if (stateId != null) a.stateId = stateId;
-    if (c.countryId != null) a.countryId = c.countryId;
+    a.countryId = countryId ?? ESTONIA_COUNTRY_ID;
     return a;
+  }
+
+  /** The Waze state (county) id for an address, when WME has it loaded. */
+  function stateIdFor(rec) {
+    try {
+      const st = sdk.DataModel.States.getAll().find(x => x.name && normCounty(x.name) === normCounty(rec.county));
+      return st ? st.id : null;
+    } catch (e) { return null; }
   }
 
   function setArrival(venueId, point) {
@@ -903,7 +931,7 @@
         const f = d.fix.address;
         const extra = { streetName: f.streetName };
         if (f.houseNumber) extra.houseNumber = f.houseNumber;
-        sdk.DataModel.Venues.updateAddress({ venueId, addressData: placeAddress({ city: f.city.name, cityObj: f.city.city }, extra) });
+        sdk.DataModel.Venues.updateAddress({ venueId, addressData: placeAddress({ city: f.city.name, cityObj: f.city.city }, extra, rec) });
       }
       return venueId;
     }
@@ -920,7 +948,7 @@
     if (d.action === 'fixStreet') {
       const venueId = d.existing.id;
       sdk.DataModel.Venues.updateAddress({
-        venueId, addressData: placeAddress(d, { streetName: d.streetName, houseNumber: rec.house }),
+        venueId, addressData: placeAddress(d, { streetName: d.streetName, houseNumber: rec.house }, rec),
       });
       setLock(d.existing);
       sdk.Editing.setSelection({ selection: { ids: [venueId], objectType: 'venue' } });
@@ -947,12 +975,12 @@
           const v = sdk.DataModel.Venues.getById({ venueId });
           if (v && !v.isResidential) sdk.DataModel.Venues.updateVenueIsResidential({ venueId, isResidential: true });
           sdk.DataModel.Venues.updateAddress({
-            venueId, addressData: placeAddress(d, { streetName: d.streetName, houseNumber: rec.house }),
+            venueId, addressData: placeAddress(d, { streetName: d.streetName, houseNumber: rec.house }, rec),
           });
           sdk.DataModel.Venues.updateVenue({ venueId, lockRank: CFG.lockRank });
         } else {
           sdk.DataModel.Venues.updateVenue({ venueId, name: rec.short, lockRank: CFG.lockRank });
-          sdk.DataModel.Venues.updateAddress({ venueId, addressData: placeAddress(d, { streetName: '' }) });
+          sdk.DataModel.Venues.updateAddress({ venueId, addressData: placeAddress(d, { streetName: '' }, rec) });
         }
         if (d.entry) setArrival(venueId, d.entry);
       } catch (e) {
