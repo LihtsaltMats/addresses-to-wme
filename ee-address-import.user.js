@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         EE aadressid
 // @namespace    ee-waze-aadressid
-// @version      0.9.6
+// @version      0.9.8
 // @description  Eesti hooneaadresside lisamine WME-sse: majanumbrid, RPP-d ja kohad
 // @match        https://www.waze.com/*editor*
 // @match        https://beta.waze.com/*editor*
@@ -100,7 +100,8 @@
   /** "Vara küla" -> "vara"; "Villa (Haanja v)" -> "villa". */
   function normCity(s) {
     return (s || '').normalize('NFC').toLowerCase().replace(/\s*\(.*\)\s*$/, '')
-      .replace(/ (küla|alevik|alev|linn|linnaosa)$/, '').trim();
+      // Full type words and the short forms Waze uses to tell namesakes apart ("Kuressaare k").
+      .replace(/\s+(küla|alevik|alev|linn|linnaosa|k|k\.|ak|ak\.|al|al\.)$/, '').trim();
   }
 
   /** The Waze city name to look for, from an ADS record. */
@@ -353,6 +354,40 @@
       && ['done', 'added', 'exists'].includes(S.progress[r.adr_id]));
   }
 
+  /** Settlement type from a name's ending: "Otepää k" / "Otepää küla" -> küla; none -> null. */
+  function cityType(name) {
+    const m = /\s+(küla|k\.?|alevik|ak\.?|alev|al\.?|linn)\s*(\(.*\))?$/i.exec((name || '').normalize('NFC').toLowerCase());
+    if (!m) return null;
+    const t = m[1].replace('.', '');
+    return { k: 'küla', ak: 'alevik', al: 'alev' }[t] || t;
+  }
+
+  /** When the county has several settlements of this name (Otepää linn, Otepää küla), the type
+   *  that a plain Waze name ("Otepää") stands for: the largest one, as Waze leaves its type off. */
+  function plainNameType(rec) {
+    const munis = S.index && S.index.counties && S.index.counties[rec.county];
+    if (!munis) return null;
+    const want = wantedCity(rec), types = new Set();
+    let n = 0;
+    for (const m of Object.values(munis)) {
+      for (const name of Object.keys(m.settlements || {})) {
+        if (normCity(name) === want) { n++; types.add(cityType(name)); }
+      }
+    }
+    if (n < 2) return null;
+    return ['linn', 'alev', 'alevik', 'küla'].find(t => types.has(t)) || null;
+  }
+
+  /** Can this Waze city name be the address's settlement? Same base name, and the type fits:
+   *  "Otepää k" only for Otepää küla, a plain "Otepää" only for the town when both exist. */
+  function cityFits(rec, cityName) {
+    if (normCity(cityName) !== wantedCity(rec)) return false;
+    const rt = cityType(rec.settlement), ct = cityType(cityName);
+    if (ct) return !rt || ct === rt;
+    const top = plainNameType(rec);
+    return !top || !rt || rt === top;
+  }
+
   /** The ADS settlement as a Waze city name: without the type word; Tallinn for its districts. */
   function cityNameFor(rec) {
     const s = rec.settlement || '';
@@ -381,7 +416,7 @@
       try { const a = sdk.DataModel.Segments.getAddress({ segmentId: d.segmentId }); name = a && a.city && a.city.name; }
       catch (e) { /* not loaded */ }
     }
-    if (!name || normCity(name) !== wantedCity(rec)) return;
+    if (!name || !cityFits(rec, name)) return;
     const key = settlementKey(rec);
     if (S.cityMemo[key] === name) return;
     S.cityMemo[key] = name;
@@ -411,7 +446,10 @@
     } catch (e) { /* not loaded */ }
     const cityObj = { stateId, countryId: countryId == null ? 67 : countryId };
     if (memo) return { name: memo, city: cityObj };   // the city this settlement already uses
-    const name = cityNameFor(rec);
+    // Beside a larger namesake (Otepää linn), the smaller one keeps its type word in its name
+    // ("Otepää küla"), so it is never attached to the town's city "Otepää".
+    const top = plainNameType(rec), rt = cityType(rec.settlement);
+    const name = top && rt && rt !== top ? rec.settlement : cityNameFor(rec);
     // Once work in this settlement has begun (an address added, or found already in Waze), the
     // city exists: WME just hasn't loaded it here. Only the first address needs a look.
     if (ambiguous) {
@@ -438,7 +476,7 @@
     if (!want) return { error: 'aadressil pole asulat' };
     const county = normCounty(rec.county);
     const matches = sdk.DataModel.Cities.getAll().filter(c => {
-      if (!c.name || normCity(c.name) !== want) return false;
+      if (!c.name || !cityFits(rec, c.name)) return false;
       if (c.stateId == null || !county) return true;
       let st = null;
       try { st = sdk.DataModel.States.getById({ stateId: c.stateId }); } catch (e) { /* not loaded */ }
