@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         EE aadressid
 // @namespace    ee-waze-aadressid
-// @version      0.9.9
+// @version      0.10.4
 // @description  Eesti hooneaadresside lisamine WME-sse: majanumbrid, RPP-d ja kohad
 // @match        https://www.waze.com/*editor*
 // @match        https://beta.waze.com/*editor*
@@ -264,6 +264,7 @@
     progressKey: null,
     mismatches: load('mismatches', []),   // {adr_id, address, ads, waze: []}
     missing: load('missing', {}),         // "settlement|street" -> [adr_id]
+    adsKeys: null,                        // "street|number" of every street address in the municipality
     cityMemo: load('cityMemo', {}),       // "county|municipality|settlement" -> Waze city name in use
     linkReview: load('linkReview', []),   // venues whose Google link needs a look (unclear, bus stop nearby)
     index: null,
@@ -528,6 +529,11 @@
     return out;
   }
 
+  /** Is "street number" a current ADS address in the loaded municipality? */
+  function adsHasAddress(street, house) {
+    return !!(S.adsKeys && street && S.adsKeys.has(`${normStreet(street)}|${normNum(house)}`));
+  }
+
   /** "6c/7" -> "6c"; null when the number has no part after a slash. */
   function baseNumber(h) {
     const m = /^([^/]+)\/.+$/.exec(h || '');
@@ -583,7 +589,9 @@
       }
       if (rec.kind === 'street' && dist <= CFG.venueRadius && a && normNum(a.houseNumber) === normNum(rec.house)) {
         if (onStreet(street)) return hit(true, `koht aadressiga ${rec.short} on juba olemas`);
-        if (dist <= CFG.sameNumberRadius && !loose) {
+        // Same number on another street that is a real ADS address (Posti 8 next to Karja 8) is a
+        // different house, not this one with an old street: leave it alone.
+        if (dist <= CFG.sameNumberRadius && !loose && !adsHasAddress(street, a.houseNumber)) {
           loose = hit(false, `numbriga ${rec.house} koht on juba ${Math.round(dist)} m kaugusel`
             + ` (tänav: ${a.street && a.street.name ? a.street.name : 'puudub'}) – kontrolli`);
           loose.street = a.street && a.street.name;
@@ -722,7 +730,8 @@
    * ADS street name, and the city is taken even if uncertain.
    */
   async function evaluate(rec, opts = {}) {
-    const force = !!opts.force;
+    const asRpp = !!opts.asRpp;            // you chose an RPP instead of a house number
+    const force = !!opts.force || asRpp;
     const p = [rec.lon, rec.lat];
     const nearby = segmentsAround(p, CFG.nearRadius);
     const roads = nearby.filter(s => NEAREST_ROAD_TYPES.has(s.seg.roadType));
@@ -735,6 +744,13 @@
       const allSegs = () => wide || (wide = segmentsAround(p, 0));
       const carries = s => s.names.some(n => normStreet(n) === want);
       const aliases = streetAliases(want, nearby.some(carries) ? nearby : allSegs());
+      if (opts.asHn) {
+        // You chose a house number instead of an RPP: on the nearest segment of its own street.
+        const seg = own[0] || allSegs().find(carries);
+        if (!seg) return { color: 'held', action: 'held', text: `tänavat „${rec.street}” pole Waze'is – nimeta segment` };
+        return { color: 'green', action: 'hn', segmentId: seg.seg.id, target: seg.near.point,
+          text: `majanumber ${rec.house} tänavale ${seg.names[0]} (${Math.round(seg.near.dist)} m, RPP asemel)` };
+      }
       const found = force ? null : await findExisting(rec, p, own, aliases);
       if (found && !found.exact && found.kind === 'venue') {
         // Same number, another street: offer to correct the street if ADS's street is in Waze.
@@ -779,7 +795,7 @@
       if (found) return existingDecision(found, rec, p, nearest, nearby);
 
       const ownNearest = own[0] || null;
-      if (ownNearest && (!nearest || ownNearest.near.dist <= nearest.near.dist + CFG.sameRoadSlack)) {
+      if (!asRpp && ownNearest && (!nearest || ownNearest.near.dist <= nearest.near.dist + CFG.sameRoadSlack)) {
         const ownDist = Math.round(ownNearest.near.dist);
         if (ownNearest.near.dist > CFG.hnMaxDist) {
           // Its own street, but far away: an RPP with an arrival point, and probably a driveway.
@@ -793,12 +809,24 @@
               + (city.note ? `; ${city.note}` : ''),
           };
         }
-        const walk = WALK_ROAD_TYPES.has(ownNearest.seg.roadType);
+        // A house number takes its city from the segment. Prefer a segment of this street whose
+        // city is the address's settlement; if none nearby has it, the card waits for you.
+        const fits = x => !!x.city && cityFits(rec, x.city);
+        let seg = ownNearest;
+        if (!fits(seg)) {
+          const alt = own.find(x => fits(x) && x.near.dist <= ownNearest.near.dist + 15 && x.near.dist <= CFG.hnMaxDist);
+          if (alt) seg = alt;
+        }
+        const segDist = Math.round(seg.near.dist);
+        const walk = WALK_ROAD_TYPES.has(seg.seg.roadType);
+        const cityOk = fits(seg);
         return {
-          color: 'green', action: 'hn', segmentId: ownNearest.seg.id,
-          target: ownNearest.near.point,
-          text: `majanumber ${rec.house} tänavale ${ownNearest.names[0]} (${ownDist} m)`
-            + (walk ? ', marsruuditav jalgtee' : ''),
+          color: cityOk ? 'green' : 'yellow', action: 'hn', segmentId: seg.seg.id,
+          target: seg.near.point,
+          text: `majanumber ${rec.house} tänavale ${seg.names[0]} (${segDist} m)`
+            + (walk ? ', marsruuditav jalgtee' : '')
+            + (cityOk ? '' : ` – segmendi linn on „${seg.city || 'puudub'}”, ADS-is ${rec.settlement}:`
+              + ' paranda segmendi linn või vali RPP-ks'),
         };
       }
       if (nearest && !nearest.names.some(n => normStreet(n) === want)) {
@@ -822,7 +850,8 @@
         entry: nearest ? entryPoint(nearest.near, p) : null, target: nearest ? nearest.near.point : null,
         // You can choose a house number on the address's own street instead.
         hnAlt: anywhere ? { segmentId: anywhere.seg.id, street: streetName, dist: Math.round(anywhere.near.dist) } : null,
-        text: (nearest ? `RPP: lähim tee on ${nearest.names[0] || 'nimetu'} (${Math.round(nearest.near.dist)} m), mitte ${rec.street}`
+        text: (asRpp ? `RPP tänavale ${streetName} (majanumbri asemel)`
+          : nearest ? `RPP: lähim tee on ${nearest.names[0] || 'nimetu'} (${Math.round(nearest.near.dist)} m), mitte ${rec.street}`
           : `RPP tänavale ${streetName}, teed pole lähedal`)
           + (nearest && nearest.near.dist > CFG.venueAutoMax ? ' – tee on kaugel, kas lisada juurdesõidutee?' : '')
           + (city.note ? `; ${city.note}` : ''),
@@ -1391,8 +1420,41 @@
   }
 
   /** Instead of the proposed RPP: a house number on the address's own street. */
+  /** An existing RPP for this address (e.g. one auto mode just added) can become a house number. */
+  function hnSwitch(cur) {
+    const d = cur && cur.decision;
+    if (!d || cur.applied || cur.rec.kind !== 'street' || d.action === 'rppToHn') return null;
+    const e = d.existing;
+    return e && e.kind === 'venue' && e.residential && !e.covered ? 'convert' : null;
+  }
+
+  /** "Muuda majanumbriks": replaces the existing RPP with a house number on its own street. */
+  async function convertRppToHn() {
+    const cur = S.current;
+    if (!hnSwitch(cur)) return null;
+    const existing = cur.decision.existing;
+    if (existing.images) { render(`Ei muudeta: RPP-l on ${existing.images} pilti, need kaoksid.`); return null; }
+    const hn = await evaluate(cur.rec, { asHn: true });
+    if (S.current !== cur) return null;
+    if (hn.action !== 'hn') { render(`Majanumbrit ei saa lisada: ${hn.text}`); return null; }
+    const d = { ...hn, action: 'rppToHn', existing };
+    try {
+      apply(cur.rec, d);
+      cur.applied = true;
+      cur.decision = d;
+      setProgress(cur.rec.adr_id, 'added');
+      logEvent(cur.rec, 'green', `RPP muudetud majanumbriks: ${hn.text}`);
+      drawCurrent(cur.rec, d);
+      render('RPP asendatud majanumbriga – kontrolli.');
+    } catch (e) {
+      render(`Viga: ${e.message || e}`);
+    }
+    return null;
+  }
+
   async function addAsHouseNumber() {
     const cur = S.current;
+    if (hnSwitch(cur)) return convertRppToHn();
     if (!cur || cur.applied || !cur.decision || !cur.decision.hnAlt) return null;
     if (await refreshCurrent() && !cur.decision.hnAlt) return null;
     const d = cur.decision;
@@ -1408,6 +1470,56 @@
       render(`Viga: ${e.message || e}`);
       return null;
     }
+  }
+
+  /** Can the current card be switched to an RPP? Before adding a house number, or when the
+   *  address already has a house number in Waze (e.g. one auto mode just added). */
+  function rppSwitch(cur) {
+    const d = cur && cur.decision;
+    if (!d || cur.applied || cur.rec.kind !== 'street') return null;
+    if (d.action === 'hn') return 'new';
+    if (d.action !== 'hnToRpp' && d.existing && d.existing.kind === 'hn' && !d.existing.covered) return 'convert';
+    return null;
+  }
+
+  /** "RPP-ks": an RPP instead of the house number; an existing house number is replaced. */
+  async function addAsRpp() {
+    const cur = S.current;
+    const how = rppSwitch(cur);
+    if (!how) return null;
+    const rpp = await evaluate(cur.rec, { asRpp: true });
+    if (S.current !== cur) return null;
+    if (rpp.action !== 'rpp') { render(`RPP-d ei saa lisada: ${rpp.text}`); return null; }
+    const d = how === 'convert' ? { ...rpp, action: 'hnToRpp', existing: cur.decision.existing } : rpp;
+    try {
+      apply(cur.rec, d);
+      rememberCity(cur.rec, rpp);
+      cur.applied = true;
+      cur.decision = d;
+      setProgress(cur.rec.adr_id, 'added');
+      logEvent(cur.rec, 'green', how === 'convert' ? `majanumber muudetud RPP-ks: ${rpp.text}` : rpp.text);
+      drawCurrent(cur.rec, d);
+      if (how === 'convert') { render('Majanumber asendatud RPP-ga – kontrolli.'); return null; }
+      render('RPP lisatud majanumbri asemel.');
+      if (S.settings.mode === 'auto') return runAuto();
+      return show(nextIndex(S.pos));
+    } catch (e) {
+      render(`Viga: ${e.message || e}`);
+      return null;
+    }
+  }
+
+  /** Skips every open address of the current street (it isn't in Waze and you won't add it now). */
+  function skipStreet() {
+    const cur = S.current;
+    if (!cur || cur.rec.kind !== 'street') return null;
+    const same = r => r.kind === 'street' && r.street === cur.rec.street && r.settlement === cur.rec.settlement;
+    let n = 0;
+    for (const r of S.queue) if (same(r) && pending(r)) { setProgress(r.adr_id, 'skipped'); n++; }
+    logEvent(cur.rec, 'grey', `tänav ${cur.rec.street} jäeti vahele (${n} aadressi)`);
+    render(`${cur.rec.street}: ${n} aadressi jäeti vahele.`);
+    if (S.settings.mode === 'auto') return runAuto();
+    return show(nextIndex(S.pos));
   }
 
   /** Selects the place in Waze that made the script skip this address, to check or delete it. */
@@ -1530,7 +1642,14 @@
         seen.add(S.queue[i].adr_id);
         const d = await show(i);
         if (!d) break;
-        if (d.action === 'none' || d.action === 'held') { logDecision(S.current.rec, d); continue; }   // nothing to add
+        if (d.action === 'held') {
+          // The street isn't in Waze: stop, so you can name the segment (the card then updates)
+          // or skip the address or the whole street.
+          logEvent(S.current.rec, 'held', `peatus: ${d.text}`);
+          render('Peatatud: tänavat pole Waze\'is – nimeta segment, „Jäta tänav vahele“ või „Jäta vahele“.');
+          break;
+        }
+        if (d.action === 'none') { logDecision(S.current.rec, d); continue; }   // nothing to add
         if (d.color !== 'green') { logEvent(S.current.rec, d.color, `peatus: ${d.text}`); render('Peatatud: see aadress vajab sind.'); break; }
         if (S.settings.autoStopGreen) { render('Peatatud: vaata üle ja vajuta Lisa – töö jätkub ise.'); break; }
         const text = await applyAndLink(S.current.rec, d, true);
@@ -1589,6 +1708,8 @@
     const entry = S.index.counties[county][municipality];
     render('Laadin…');
     const recs = await fetchJson(entry.file);
+    // Every street address of the municipality, to tell a neighbour's address from an old one.
+    S.adsKeys = new Set(recs.filter(r => r.kind === 'street').map(r => `${normStreet(r.street)}|${normNum(r.house)}`));
     const chosen = recs.filter(r => (r.settlement || '') === settlement);
     const unconfirmed = loadProgress(county, municipality);
     S.queue = orderQueue(chosen);
@@ -1657,6 +1778,9 @@
         + btn('skip', 'Jäta vahele', 'chevron-double-right', 'text')
         + (cur ? btn('exists', 'On olemas', 'location-check-fill', 'text') : '')
         + (d && !cur.applied && d.hnAlt ? btn('asHn', `Majanumbriks (${esc(d.hnAlt.street)})`, 'home') : '')
+        + (hnSwitch(cur) ? btn('asHn', 'Muuda majanumbriks', 'road', 'text') : '')
+        + (rppSwitch(cur) ? btn('asRpp', rppSwitch(cur) === 'convert' ? 'Muuda RPP-ks' : 'RPP-ks', 'home', 'text') : '')
+        + (d && !cur.applied && d.action === 'held' ? btn('skipStreet', 'Jäta tänav vahele', 'chevron-double-right', 'text') : '')
         + (d && !cur.applied && !ACTIONS.has(d.action) ? btn('force', 'Lisa', 'plus', 'text') : '')
         + primaryButton(cur, mode === 'off' ? 'primary' : 'secondary')
         + '</div>';
@@ -1678,7 +1802,7 @@
         <wz-radio-group class="eea-modes" layout="vertical">${radio('off', 'Käsitsi')}${radio('view', 'Rohelised vaates')}${radio('auto', 'Automaatne')}</wz-radio-group>
         <div class="eea-card eea-${color}">
           ${cur ? `<div class="eea-addr eea-jump" data-a="jump" title="Näita kaardil">${icon(STATUS_ICON[color] || 'info')} ${esc(cur.rec.short)} ${icon('current-location')}</div>
-                   <div class="eea-sub">${esc(cur.rec.settlement || '')} · ${cur.rec.kind === 'street' ? 'tänavaaadress' : 'kohanimi'}${cur.rec.pending ? ' · ootel' : ''}</div>
+                   <div class="eea-sub">${esc(cur.rec.settlement || '')} · ${cur.rec.kind === 'street' ? 'tänavaaadress' : 'kohanimi'}${cur.rec.obj_type === 'CU' ? ' · ADS-is ainult krunt, hoonet pole' : ''}${cur.rec.pending ? ' · ootel' : ''}</div>
                    <div class="eea-dec">${d ? esc(d.text) : 'Kontrollin…'}</div>
                    ${d && d.existing ? `<div class="eea-link eea-existing" data-a="selectExisting">${icon('location')} ${d.existing.kind === 'venue' ? 'Vali olemasolev koht' : 'Näita olemasolevat majanumbrit'}</div>` : ''}`
                 : `<div class="eea-sub">${S.queue.length && !S.queue.some(pending) ? 'Kõik selle asula aadressid on üle vaadatud.' : 'Vali asula, vajuta Laadi ja siis Järgmine.'}</div>`}
@@ -1761,6 +1885,8 @@
     else if (act === 'exists') markExists();
     else if (act === 'jump') jumpToCurrent();
     else if (act === 'asHn') addAsHouseNumber();
+    else if (act === 'asRpp') addAsRpp();
+    else if (act === 'skipStreet') skipStreet();
     else if (act === 'selectExisting') selectExisting();
     else if (act === 'force') forceAdd();
     else if (act === 'back') back();
@@ -1890,7 +2016,8 @@
     shortcut('go', 'lisa / järgmine', 'A+g', () => go());
     shortcut('exists', 'on olemas', 'A+e', () => markExists());
     shortcut('jump', 'näita aadressi kaardil', 'A+j', () => jumpToCurrent());
-    shortcut('asHn', 'lisa RPP asemel majanumbrina', 'A+h', () => addAsHouseNumber());
+    shortcut('asHn', 'RPP asemel majanumber', 'A+h', () => addAsHouseNumber());
+    shortcut('asRpp', 'lisa majanumbri asemel RPP', 'A+r', () => addAsRpp());
     shortcut('skip', 'jäta vahele', 'A+x', () => skip());
     shortcut('back', 'tagasi', 'A+b', () => back());
     shortcut('accept', 'lisa rohelised vaates', 'A+v', () => acceptGreenInView());
@@ -1927,7 +2054,7 @@
 
   // For tests outside WME.
   if (typeof module !== 'undefined') {
-    module.exports = { nextAutoIndex, rememberCity, noteLinkReview, inView, flushProgress, chooseGoogleMatch, linkText, logEvent, logDecision, refreshCurrent, dataQuiet, _dataArrived: () => noteDataArrival(null), apply, placeSpot, entryPoint, normStreet, normCity, normCounty, wantedCity, nearestOnLine, orderQueue, houseKey, evaluate,
+    module.exports = { hnSwitch, rppSwitch, nextAutoIndex, rememberCity, noteLinkReview, inView, flushProgress, chooseGoogleMatch, linkText, logEvent, logDecision, refreshCurrent, dataQuiet, _dataArrived: () => noteDataArrival(null), apply, placeSpot, entryPoint, normStreet, normCity, normCounty, wantedCity, nearestOnLine, orderQueue, houseKey, evaluate,
       loadProgress, onSaved, setProgress, _setSdk: s => { sdk = s; }, _state: S };
   }
 })();
