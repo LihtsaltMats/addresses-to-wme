@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         EE aadressid
 // @namespace    ee-waze-aadressid
-// @version      0.11.4
+// @version      0.11.5
 // @description  Eesti hooneaadresside lisamine WME-sse: majanumbrid, RPP-d ja kohad
 // @match        https://www.waze.com/*editor*
 // @match        https://beta.waze.com/*editor*
@@ -2189,14 +2189,50 @@
 
   // ------------------------------------------------------------------ start
 
-  function shortcut(id, description, keys, callback) {
+  // Shortcuts never take keys another script (PIE, WME Toolbox, …) uses: they're registered a few
+  // seconds after start, so the others are in first, and a key that is in use is left empty – set
+  // your own in WME's keyboard shortcuts. Keys you change there are remembered for next time.
+  const SHORTCUT_STORE = 'eea-shortcuts';
+
+  function savedShortcuts() {
+    try { return JSON.parse(localStorage.getItem(SHORTCUT_STORE) || '{}'); } catch (e) { return {}; }
+  }
+
+  function saveShortcuts() {
     try {
-      sdk.Shortcuts.createShortcut({ shortcutId: `${SCRIPT_ID}-${id}`, description: `${SCRIPT_NAME}: ${description}`, shortcutKeys: keys, callback });
+      const mine = {};
+      for (const k of sdk.Shortcuts.getAllShortcuts()) mine[k.shortcutId] = k.shortcutKeys || '';
+      if (Object.keys(mine).length) localStorage.setItem(SHORTCUT_STORE, JSON.stringify(mine));
+    } catch (e) { /* ignore */ }
+  }
+
+  function shortcut(id, description, keys, callback) {
+    const shortcutId = `${SCRIPT_ID}-${id}`;
+    const saved = savedShortcuts();
+    let want = shortcutId in saved ? (saved[shortcutId] || null) : keys;
+    try { if (want && sdk.Shortcuts.areShortcutKeysInUse({ shortcutKeys: want })) want = null; } catch (e) { want = null; }
+    try {
+      sdk.Shortcuts.createShortcut({ shortcutId, description: `${SCRIPT_NAME}: ${description}`, shortcutKeys: want, callback });
     } catch (e) {
       try {
-        sdk.Shortcuts.createShortcut({ shortcutId: `${SCRIPT_ID}-${id}`, description: `${SCRIPT_NAME}: ${description}`, shortcutKeys: null, callback });
+        sdk.Shortcuts.createShortcut({ shortcutId, description: `${SCRIPT_NAME}: ${description}`, shortcutKeys: null, callback });
       } catch (e2) { console.warn(SCRIPT_NAME, 'shortcut', id, e2); }
     }
+  }
+
+  function registerShortcuts() {
+    // Defaults only where they are free. No Alt+R: PIE uses it.
+    shortcut('go', 'lisa / järgmine', 'A+g', () => go());
+    shortcut('exists', 'on olemas', 'A+e', () => markExists());
+    shortcut('jump', 'näita aadressi kaardil', 'A+j', () => jumpToCurrent());
+    shortcut('asHn', 'RPP asemel majanumber', 'A+h', () => addAsHouseNumber());
+    shortcut('asRpp', 'lisa majanumbri asemel RPP', null, () => addAsRpp());
+    shortcut('skip', 'jäta vahele', 'A+x', () => skip());
+    shortcut('back', 'tagasi', 'A+b', () => back());
+    shortcut('accept', 'lisa rohelised vaates', 'A+v', () => acceptGreenInView());
+    shortcut('area', 'järgmine ala', 'A+n', () => nextArea());
+    window.addEventListener('beforeunload', saveShortcuts);
+    setInterval(saveShortcuts, 60000);
   }
 
   async function init() {
@@ -2211,15 +2247,7 @@
 
     initLayer();
     trackDataArrivals();
-    shortcut('go', 'lisa / järgmine', 'A+g', () => go());
-    shortcut('exists', 'on olemas', 'A+e', () => markExists());
-    shortcut('jump', 'näita aadressi kaardil', 'A+j', () => jumpToCurrent());
-    shortcut('asHn', 'RPP asemel majanumber', 'A+h', () => addAsHouseNumber());
-    shortcut('asRpp', 'lisa majanumbri asemel RPP', 'A+r', () => addAsRpp());
-    shortcut('skip', 'jäta vahele', 'A+x', () => skip());
-    shortcut('back', 'tagasi', 'A+b', () => back());
-    shortcut('accept', 'lisa rohelised vaates', 'A+v', () => acceptGreenInView());
-    shortcut('area', 'järgmine ala', 'A+n', () => nextArea());
+    setTimeout(registerShortcuts, 5000);   // after the other scripts have taken their keys
     document.addEventListener('keydown', e => { if (e.key === 'Escape' && S.running) S.stop = true; });
     sdk.Events.on({ eventName: 'wme-save-finished', eventHandler: onSaved });
     // When you edit the map (add or name a road, move something), check the current address
