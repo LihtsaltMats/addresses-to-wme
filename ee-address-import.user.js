@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         EE aadressid
 // @namespace    ee-waze-aadressid
-// @version      0.11.5
+// @version      0.11.9
 // @description  Eesti hooneaadresside lisamine WME-sse: majanumbrid, RPP-d ja kohad
 // @match        https://www.waze.com/*editor*
 // @match        https://beta.waze.com/*editor*
@@ -1089,6 +1089,7 @@
 
   const TRANSIT_TYPES = new Set(['transit_station', 'bus_station', 'train_station', 'subway_station', 'light_rail_station']);
   const LINK_MAX_DIST = 300;     // m
+  const COPY_DIST = 50;          // m: same-named Google results this close together are one place
 
   async function waitFor(fn, ms = 4000, step = 150) {
     const t0 = Date.now();
@@ -1110,8 +1111,15 @@
       .sort((a, b) => a.dist - b.dist);
     if (!candidates.length) return { pick: null, transit, reason: 'sama nimega Google kohta ei leitud' };
     if (!fit.length) return { pick: null, transit, reason: transit.length ? 'leiti ainult bussipeatus' : `sama nimega koht on üle ${LINK_MAX_DIST} m kaugusel` };
-    if (fit.length > 1 && fit[1].dist <= 2 * fit[0].dist + 20) return { pick: null, transit, reason: 'mitu sama nimega kohta lähestikku' };
-    return { pick: fit[0], transit, reason: '' };
+    // Google often has the same farm twice ("Kure, Rebaste" and "Kure, Kure, Rebaste küla, …") a few
+    // metres apart: those are one place, so the nearest is linked. Only a second same-named place
+    // that is clearly elsewhere but about as near makes it unclear.
+    const apart = (a, b) => (a.at && b.at ? distance(a.at, b.at) : Infinity);
+    const rivals = fit.slice(1).filter(c => apart(c, fit[0]) > COPY_DIST && c.dist <= 2 * fit[0].dist + 20);
+    if (fit[0].dist > 10 && rivals.length) return { pick: null, transit, reason: 'mitu sama nimega kohta lähestikku' };
+    // The copies of the same place are all linked.
+    const also = fit.slice(1).filter(c => apart(c, fit[0]) <= COPY_DIST);
+    return { pick: fit[0], also, transit, reason: '' };
   }
 
   function googleDetails(placeId) {
@@ -1138,7 +1146,8 @@
   function linkText(m) {
     const t = m.transit.map(c => `bussipeatus (${Math.round(c.dist)} m)`);
     const also = t.length ? `; lähedal ka ${t.join(', ')}` : '';
-    if (m.pick) return `Google link valitud (${Math.round(m.pick.dist)} m)${also}`;
+    const copies = m.alsoLinked ? ` + ${m.alsoLinked} sama koha koopia` : '';
+    if (m.pick) return `Google link valitud (${Math.round(m.pick.dist)} m)${copies}${also}`;
     return `Google link jäi valimata: ${m.reason}${also}`;
   }
 
@@ -1182,8 +1191,18 @@
       if (m.pick) {
         m.pick.el.click();
         await sleep(500);
+        m.alsoLinked = 0;
+        for (const c of m.also || []) {
+          if (await linkGoogleTo(venueId, name, c, false)) m.alsoLinked++;
+        }
       } else if (!leaveOpen) {
         field.value = '';
+        field.dispatchEvent(new Event('input', { bubbles: true, composed: true }));
+      } else {
+        // Left for you: the list of suggestions stays open under the name, ready to click.
+        // (WME empties the box when it loses focus, so the name is typed in again.)
+        field.focus();
+        field.value = name;
         field.dispatchEvent(new Event('input', { bubbles: true, composed: true }));
       }
       noteLinkReview(rec, m);
@@ -1219,7 +1238,7 @@
    *  ("Tombi 7H94+26 Päidre, Viljandi County, Estonia" – tested: the code alone, or name + code
    *  without the place, finds nothing). Accepts the exact Google place, or a transit stop that Google
    *  puts within 10 m of it (the same stop can come with another id). True when a link was added. */
-  async function linkGoogleTo(venueId, searchName, stop) {
+  async function linkGoogleTo(venueId, searchName, stop, transitOnly = true) {
     try {
       const count = () => ((sdk.DataModel.Venues.getById({ venueId }) || {}).externalProviderIds || []).length;
       const before = count();
@@ -1251,7 +1270,8 @@
           for (const e of items.slice(0, 4)) {
             const x = await googleDetails(e.getAttribute('item-id'));
             const loc = x && x.geometry && x.geometry.location;
-            if (loc && (x.types || []).some(t => TRANSIT_TYPES.has(t)) && distance(stop.at, [loc.lng(), loc.lat()]) <= 10) { item = e; break; }
+            const isTransit = (x && x.types || []).some(t => TRANSIT_TYPES.has(t));
+            if (loc && isTransit === transitOnly && distance(stop.at, [loc.lng(), loc.lat()]) <= 10) { item = e; break; }
           }
         }
         if (item) {
@@ -1942,14 +1962,23 @@
   function render(msg) {
     if (msg !== undefined) message = msg;
     if (!pane) return;
+    // Don't redraw under an open list you're choosing from; redraw when you leave it.
+    const focused = document.activeElement;
+    if (focused && focused.tagName === 'SELECT' && pane.contains(focused)) {
+      focused.addEventListener('blur', () => setTimeout(() => render(), 0), { once: true });
+      return;
+    }
     const last = load('last', {});
     const counties = S.index ? Object.keys(S.index.counties) : [];
     const munis = S.index && last.county && S.index.counties[last.county] ? Object.keys(S.index.counties[last.county]) : [];
     const setts = S.index && last.county && last.municipality && S.index.counties[last.county] && S.index.counties[last.county][last.municipality]
       ? Object.keys(S.index.counties[last.county][last.municipality].settlements) : [];
+    // Plain browser lists: they open on the last choice and jump to a name when you type letters
+    // (WME's own list does neither).
     const select = (k, label, list, sel) =>
-      `<wz-select data-k="${k}" label="${label}" placeholder="Vali…" value="${esc(sel || '')}">`
-      + list.map(v => `<wz-option value="${esc(v)}">${esc(v)}</wz-option>`).join('') + '</wz-select>';
+      `<label class="eea-select"><span>${label}</span><select data-k="${k}"${list.length ? '' : ' disabled'}>`
+      + `<option value=""${sel ? '' : ' selected'}>Vali…</option>`
+      + list.map(v => `<option value="${esc(v)}"${v === sel ? ' selected' : ''}>${esc(v)}</option>`).join('') + '</select></label>';
 
     const done = S.queue.filter(r => !pending(r)).length;
     const added = S.queue.filter(r => S.progress[r.adr_id] === 'added').length;
@@ -2139,6 +2168,7 @@
       if (k === 'county') { last.municipality = ''; last.settlement = ''; }
       if (k === 'municipality') last.settlement = '';
       save('last', last);
+      ev.target.blur();          // the blur redraws, with the next list filled
       render();
     }
   }
@@ -2185,6 +2215,10 @@
     .eea-log-held .w-icon { color: #7a5cc7; }
     .eea-log-grey .w-icon { color: var(--content_p3); }
     .eea wz-text-input, .eea wz-select { display: block; }
+    .eea-select { display: flex; flex-direction: column; gap: 2px; font-size: 12px; color: var(--content_p2); }
+    .eea-select select { font: inherit; font-size: 13px; color: var(--content_default); background: var(--background_default);
+      border: 1px solid var(--hairline_strong, #c5c9cc); border-radius: 6px; padding: 6px 8px; height: 34px; }
+    .eea-select select:focus { outline: 2px solid var(--primary, #0075e3); outline-offset: -1px; }
   `;
 
   // ------------------------------------------------------------------ start
