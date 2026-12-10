@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         EE aadressid
 // @namespace    ee-waze-aadressid
-// @version      0.10.6
+// @version      0.11.4
 // @description  Eesti hooneaadresside lisamine WME-sse: majanumbrid, RPP-d ja kohad
 // @match        https://www.waze.com/*editor*
 // @match        https://beta.waze.com/*editor*
@@ -249,6 +249,7 @@
     offsetEast: 3,          // m: new house numbers and places sit this far east of the address point
     offsetNorth: 0,         // m: ...and this far north, so the number on the map stays readable
     offerMoves: false,      // offer to move existing RPPs and venues onto their spot (always confirmed)
+    busStops: true,         // add a same-named bus stop Google finds next to a farm, then stop
     autoStopGreen: false,   // auto mode also stops at green proposals; Lisa then continues the run
   };
 
@@ -272,6 +273,7 @@
     pos: -1,
     current: null,                        // {rec, decision, applied}
     log: [],                              // this session: what was done to which address, and why
+    pauseAfter: null,                     // set when something was added that you should look at (bus stop)
     running: false,
     stop: false,
   };
@@ -652,7 +654,11 @@
     const named = !found.residential && rec.kind === 'place';
     // The name should be the ADS name; " talu" is removed from an OTHER place but kept on a FARM.
     const farmTalu = (found.categories || []).includes('FARM') && isTaluName(found.name, rec.short);
-    if (named && !farmTalu && found.name !== rec.short) { fixes.push(`nimi „${rec.short}”`); fix.name = rec.short; }
+    if (named && !farmTalu && found.name !== rec.short) {
+      fixes.push(`nimi „${found.name || ''}” → „${rec.short}”`);
+      fix.name = rec.short;
+      if (found.name) fix.removes = true;           // replaces an existing name
+    }
     if (lockWrong(found)) { fixes.push('lukk L2'); fix.lock = true; }
     // The arrival point is worked out from where the place actually is, not from the ADS point:
     // an old place can stand on the other side of the road from its address point.
@@ -671,8 +677,9 @@
     const streetWrong = named && !!found.streetName;
     if (cityWrong || streetWrong) {
       const parts = [];
-      if (cityWrong) parts.push(`linn ${city.name}`);
-      if (streetWrong) parts.push('tänav tühjaks');
+      if (cityWrong) parts.push(found.cityName ? `linn „${found.cityName}” → „${city.name}”` : `linn ${city.name}`);
+      if (streetWrong) parts.push(`tänav „${found.streetName}” eemaldatakse`);
+      if (streetWrong || (cityWrong && found.cityName)) fix.removes = true;
       fixes.push(`aadress (${parts.join(', ')})`);
       fix.address = {
         city: cityWrong ? city : { name: found.cityName, city: null },
@@ -686,6 +693,7 @@
       if (!at || distance(at, entry) > CFG.navKeep) {
         fixes.push(`sissepääs teele ${arrival.road}`);
         fix.entry = entry;
+        fix.removes = true;                         // replaces the existing arrival point
       }
     }
     return { fixes, fix };
@@ -711,7 +719,7 @@
     }
     const { fixes, fix } = placeFixes(found, rec, nearby, nearest, p);
     if (fixes.length) {
-      // Green: name, lock level, Google link and address are safe to fix without asking.
+      // Tidying up is always automatic; the card and the history list each change as old -> new.
       return {
         color: 'green', action: 'tidy', existing: found, fix,
         target: fix.entry || found.coords || null,
@@ -935,17 +943,31 @@
     } catch (e) { return null; }
   }
 
-  /** After adding a house number: moves its stop point to `at` (e.g. where the RPP it replaced had
-   *  its arrival point). WME has just added it, so it is looked up on its segment by number. */
-  async function keepStopPoint(segmentId, number, at) {
+  /**
+   * Adds a house number and, when `at` is given, moves its stop point there. The new house
+   * number's id comes from WME's data-model event for it (a server fetch doesn't see unsaved
+   * house numbers).
+   */
+  async function addHouseNumberKeepingStop(args, at) {
+    const ids = [];
+    let off = null;
+    if (at) {
+      try {
+        off = sdk.Events.on({ eventName: 'wme-data-model-objects-added', eventHandler: e => {
+          if (e && e.dataModelName === 'segmentHouseNumbers') ids.push(...(e.objectIds || []));
+        } });
+      } catch (e) { off = null; }
+    }
+    sdk.DataModel.HouseNumbers.addHouseNumber(args);
+    if (!at || !off) return;
     try {
-      await sleep(300);
-      const hns = await sdk.DataModel.HouseNumbers.fetchHouseNumbers({ segmentIds: [segmentId] });
-      const h = (hns || []).find(x => normNum(x.number) === normNum(number));
-      if (!h) return;
-      sdk.DataModel.HouseNumbers.moveHouseNumberFractionPoint({ houseNumberId: String(h.id), fractionPoint: pointGeom(at) });
+      for (let t = 0; t < 15 && !ids.length; t++) await sleep(100);
+      if (!ids.length) { console.warn(SCRIPT_NAME, 'stop point not kept: new house number not seen'); return; }
+      sdk.DataModel.HouseNumbers.moveHouseNumberFractionPoint({ houseNumberId: String(ids[ids.length - 1]), fractionPoint: pointGeom(at) });
     } catch (e) {
       console.warn(SCRIPT_NAME, 'stop point not kept', e);
+    } finally {
+      off();
     }
   }
 
@@ -961,16 +983,14 @@
     if (d.action === 'rppToHn') {
       // The house number first, then the RPP it replaces. The RPP's arrival point becomes the
       // house number's stop point when it lies by the house number's own street.
-      sdk.DataModel.HouseNumbers.addHouseNumber({ number: rec.house, point: pointGeom(placeSpot(p)), segmentId: d.segmentId });
       const nav = (d.existing.navigationPoints || []).find(n => n.isPrimary) || (d.existing.navigationPoints || [])[0];
       const at = nav && nav.point && nav.point.coordinates;
-      sdk.DataModel.Venues.deleteVenue({ venueId: String(d.existing.id) });
       // Only when that point is next to the house number's own street: a stop point on another
       // street would attach the house number to that street. It goes onto the street itself.
       const road = at ? segmentsAround(at, 20)[0] : null;
-      if (road && road.names.some(n => normStreet(n) === normStreet(rec.street))) {
-        keepStopPoint(d.segmentId, rec.house, road.near.point);
-      }
+      const keep = road && road.names.some(n => normStreet(n) === normStreet(rec.street)) ? road.near.point : null;
+      addHouseNumberKeepingStop({ number: rec.house, point: pointGeom(placeSpot(p)), segmentId: d.segmentId }, keep);
+      sdk.DataModel.Venues.deleteVenue({ venueId: String(d.existing.id) });
       return null;
     }
     if (d.action === 'tidy') {
@@ -992,8 +1012,12 @@
       // The RPP first (it removes itself if its address can't be set), then the old house number.
       // Its arrival point goes where the house number's stop point was: the same spot along the
       // same road, 10 m to the house's side as for any RPP.
+      // Only when the road nearest to the house is its own street; when another road is nearer
+      // (often why it becomes an RPP), the arrival point goes to that road as for any new RPP.
       const sp = d.existing.stopPoint;
-      const road = sp ? segmentsAround(sp, 20).find(x => x.seg.geometry && x.seg.geometry.coordinates) : null;
+      const nearestRoad = segmentsAround(p, CFG.nearRadius).find(x => NEAREST_ROAD_TYPES.has(x.seg.roadType));
+      const ownIsNearest = nearestRoad && nearestRoad.names.some(n => normStreet(n) === normStreet(rec.street));
+      const road = sp && ownIsNearest ? segmentsAround(sp, 20).find(x => x.seg.geometry && x.seg.geometry.coordinates) : null;
       if (road) d = { ...d, entry: entryPoint(nearestOnLine(road.seg.geometry.coordinates, sp), placeSpot(p)) };
       const venueId = apply(rec, { ...d, action: 'rpp' }, opts);
       sdk.DataModel.HouseNumbers.deleteHouseNumber({ houseNumberId: String(d.existing.id) });
@@ -1096,7 +1120,7 @@
     const svc = new g.PlacesService(document.createElement('div'));
     return new Promise(resolve => {
       try {
-        svc.getDetails({ placeId, fields: ['types', 'geometry'] }, (place, status) => resolve(status === 'OK' ? place : null));
+        svc.getDetails({ placeId, fields: ['types', 'geometry', 'plus_code'] }, (place, status) => resolve(status === 'OK' ? place : null));
       } catch (e) { resolve(null); }
     });
   }
@@ -1123,7 +1147,10 @@
    * Returns a short text for the history, or null when the search couldn't be used.
    * With leaveOpen, an unclear search stays open with the name typed in.
    */
+  let lastGoogleMatch = null;
+
   async function linkGoogle(venueId, name, p, leaveOpen, rec) {
+    lastGoogleMatch = null;
     try {
       sdk.Editing.setSelection({ selection: { ids: [String(venueId)], objectType: 'venue' } });
       const addButton = await waitFor(() => document.querySelector('.external-providers-control wz-button.external-provider-add-new')
@@ -1147,9 +1174,11 @@
         const id = e.getAttribute('item-id');
         const d = await googleDetails(id);
         const loc = d && d.geometry && d.geometry.location;
-        candidates.push({ id, el: e, types: (d && d.types) || [], dist: loc ? distance(p, [loc.lng(), loc.lat()]) : null });
+        candidates.push({ id, el: e, types: (d && d.types) || [], dist: loc ? distance(p, [loc.lng(), loc.lat()]) : null,
+          at: loc ? [loc.lng(), loc.lat()] : null, place: ((e.getAttribute('title') || '').split(',')[1] || '').trim() });
       }
       const m = chooseGoogleMatch(candidates);
+      lastGoogleMatch = m;
       if (m.pick) {
         m.pick.el.click();
         await sleep(500);
@@ -1163,6 +1192,123 @@
       console.warn(SCRIPT_NAME, 'Google link failed', e);
       return null;
     }
+  }
+
+  // ------------------------------------------------------------------ bus stops
+  //
+  // A same-named bus stop that Google finds next to a farm ("Ruuna") is added as one Waze place for
+  // both directions: "Ruuna bussipeatus", category bus station, at the middle of the stops Google
+  // has, linked to the nearest of them. Then the script stops so you can check it.
+
+  /** Open Location Code ("plus code") of a point, 10 digits, e.g. "9GG82PX6+QF". */
+  function plusCode([lon, lat]) {
+    const A = '23456789CFGHJMPQRVWX';
+    let la = Math.min(Math.max(lat, -90), 90 - 1e-10) + 90, lo = (((lon + 180) % 360) + 360) % 360;
+    let code = '', res = 20;
+    for (let i = 0; i < 5; i++) {
+      const a = Math.floor(la / res), b = Math.floor(lo / res);
+      code += A[a] + A[b];
+      la -= a * res; lo -= b * res; res /= 20;
+      if (i === 3) code += '+';
+    }
+    return code;
+  }
+
+  /** Links a place to one particular Google stop. WME's name search often lists only one of two
+   *  same-named stops; the other is found with the name and its plus code with the place
+   *  ("Tombi 7H94+26 Päidre, Viljandi County, Estonia" – tested: the code alone, or name + code
+   *  without the place, finds nothing). Accepts the exact Google place, or a transit stop that Google
+   *  puts within 10 m of it (the same stop can come with another id). True when a link was added. */
+  async function linkGoogleTo(venueId, searchName, stop) {
+    try {
+      const count = () => ((sdk.DataModel.Venues.getById({ venueId }) || {}).externalProviderIds || []).length;
+      const before = count();
+      sdk.Editing.setSelection({ selection: { ids: [String(venueId)], objectType: 'venue' } });
+      const d = await googleDetails(stop.id);
+      const pc = d && d.plus_code;
+      const queries = [searchName];
+      if (pc && pc.compound_code) queries.push(`${searchName} ${pc.compound_code}`);
+      else if (stop.place) queries.push(`${searchName} ${plusCode(stop.at).slice(4)} ${stop.place}`);
+      for (const query of queries) {
+        let auto = document.querySelector('.external-providers-control wz-autocomplete');
+        if (!auto) {
+          const addButton = await waitFor(() => document.querySelector('.external-providers-control wz-button.external-provider-add-new'));
+          if (!addButton) return false;
+          addButton.click();
+          auto = await waitFor(() => document.querySelector('.external-providers-control wz-autocomplete'), 2000);
+        }
+        const field = auto && await waitFor(() => auto.shadowRoot.querySelector('#text-input').shadowRoot.querySelector('input'), 2000);
+        if (!field) return false;
+        field.focus();
+        field.value = query;
+        field.dispatchEvent(new Event('input', { bubbles: true, composed: true }));
+        const items = await waitFor(() => {
+          const list = [...auto.shadowRoot.querySelectorAll('wz-menu-item')];
+          return list.length ? list : null;
+        }, 5000) || [];
+        let item = items.find(e => e.getAttribute('item-id') === stop.id);
+        if (!item) {
+          for (const e of items.slice(0, 4)) {
+            const x = await googleDetails(e.getAttribute('item-id'));
+            const loc = x && x.geometry && x.geometry.location;
+            if (loc && (x.types || []).some(t => TRANSIT_TYPES.has(t)) && distance(stop.at, [loc.lng(), loc.lat()]) <= 10) { item = e; break; }
+          }
+        }
+        if (item) {
+          item.click();
+          await sleep(1000);
+          return count() > before;
+        }
+        field.value = '';
+        field.dispatchEvent(new Event('input', { bubbles: true, composed: true }));
+        await sleep(300);
+      }
+      return false;
+    } catch (e) {
+      console.warn(SCRIPT_NAME, 'bus stop link failed', e);
+      return false;
+    }
+  }
+
+  /** Adds the bus stop for a farm's Google result, unless it is in Waze already. Returns a history
+   *  text, or null when nothing was added. */
+  async function addBusStop(rec, m) {
+    if (!m || !m.transit || !m.transit.length) return null;
+    const stops = m.transit.filter(c => c.at);
+    if (!stops.length) return null;
+    const pt = [stops.reduce((a, c) => a + c.at[0], 0) / stops.length, stops.reduce((a, c) => a + c.at[1], 0) / stops.length];
+    const name = `${rec.short} bussipeatus`;
+    const there = sdk.DataModel.Venues.getAll().find(v => {
+      const c = geomPoint(v.geometry);
+      return c && distance(pt, c) <= 300 && (v.categories || []).includes('BUS_STATION')
+        && normStreet(v.name).startsWith(normStreet(rec.short));
+    });
+    if (there) return `bussipeatus „${there.name}” on juba olemas`;
+    if (!S.settings.busStops) {
+      // Not added for you: still stop and say it's there, so it isn't missed.
+      S.pauseAfter = { lon: pt[0], lat: pt[1], venueId: null, text: `Lähedal on Google'i bussipeatus „${rec.short}”, Waze'is seda pole – lisa see.` };
+      return `lähedal on bussipeatus „${rec.short}”, Waze'is pole`;
+    }
+    const city = findCity(rec, segmentsAround(pt, CFG.nearRadius), true);
+    const venueId = String(sdk.DataModel.Venues.addVenue({ category: 'BUS_STATION', geometry: pointGeom(pt) }));
+    try {
+      sdk.DataModel.Venues.updateVenue({ venueId, name, lockRank: CFG.lockRank });
+      if (!city.error) {
+        sdk.DataModel.Venues.updateAddress({ venueId, addressData: placeAddress({ city: city.name, cityObj: city.city }, { streetName: '' }, rec) });
+      }
+    } catch (e) {
+      try { sdk.DataModel.Venues.deleteVenue({ venueId }); } catch (e2) { /* already gone */ }
+      throw e;
+    }
+    // Every direction's Google stop is linked to the one Waze place, nearest first.
+    let linked = 0;
+    for (const st of stops.slice().sort((a, b) => a.dist - b.dist)) {
+      if (await linkGoogleTo(venueId, rec.short, st)) linked++;
+    }
+    sdk.Editing.setSelection({ selection: { ids: [venueId], objectType: 'venue' } });
+    const links = linked === stops.length ? `${linked} Google linki` : `Google linke ${linked}/${stops.length}`;
+    S.pauseAfter = { lon: pt[0], lat: pt[1], venueId, text: `Lisatud „${name}” (${links})` + ' – kontrolli.' };
+    return `lisatud „${name}” (${links})`;
   }
 
   // ------------------------------------------------------------------ map
@@ -1258,6 +1404,7 @@
     try {
       sdk.Events.trackDataModelEvents({ dataModelName: 'segments' });
       sdk.Events.trackDataModelEvents({ dataModelName: 'venues' });
+      sdk.Events.trackDataModelEvents({ dataModelName: 'segmentHouseNumbers' });
       sdk.Events.on({ eventName: 'wme-data-model-objects-added', eventHandler: noteDataArrival });
       sdk.Events.on({ eventName: 'wme-map-data-loaded', eventHandler: () => noteDataArrival(null) });
       dataEvents = true;
@@ -1392,6 +1539,7 @@
         cur.applied = true;
         setProgress(cur.rec.adr_id, 'added');
         logEvent(cur.rec, 'green', text);
+        if (pauseForCheck()) return null;
         if (d.action === 'hn') {
           render('Majanumber lisatud.');
           // In auto mode that stops at green, a confirmed green addition continues the run.
@@ -1422,8 +1570,13 @@
     const needsLink = (d.action === 'venue') || (d.action === 'tidy' && d.fix.google);
     if (!needsLink || !id) return d.text;
     const link = await linkGoogle(id, rec.short, [rec.lon, rec.lat], !auto, rec);
-    if (auto) { try { sdk.Editing.clearSelection(); } catch (e) { /* ignore */ } }
-    return link ? `${d.text}; ${link}` : d.text;
+    let bus = null;
+    try { bus = await addBusStop(rec, lastGoogleMatch); } catch (e) {
+      bus = `bussipeatust ei saanud lisada: ${e.message || e}`;
+      S.pauseAfter = { lon: rec.lon, lat: rec.lat, venueId: null, text: `Lähedal on bussipeatus „${rec.short}”, aga selle lisamine ebaõnnestus – lisa käsitsi.` };
+    }
+    if (auto && !S.pauseAfter) { try { sdk.Editing.clearSelection(); } catch (e) { /* ignore */ } }
+    return [d.text, link, bus].filter(Boolean).join('; ');
   }
 
   /** "Lisa" on a card with nothing to add: you know better than the script; add the address,
@@ -1441,6 +1594,7 @@
       cur.applied = true;
       setProgress(cur.rec.adr_id, 'added');
       logEvent(cur.rec, 'green', `lisatud käsitsi: ${text}`);
+      if (pauseForCheck()) return null;
       render('Lisatud – kontrolli ja vajuta Järgmine.');
     } catch (e) {
       render(`Viga: ${e.message || e}`);
@@ -1564,6 +1718,17 @@
     }
   }
 
+  /** After a bus stop was added: show it and stop, so you can check it. True when paused. */
+  function pauseForCheck() {
+    const b = S.pauseAfter;
+    if (!b) return false;
+    S.pauseAfter = null;
+    try { sdk.Map.setMapCenter({ lonLat: { lon: b.lon, lat: b.lat }, zoomLevel: CFG.zoom }); } catch (e) { /* ignore */ }
+    if (b.venueId) { try { sdk.Editing.setSelection({ selection: { ids: [String(b.venueId)], objectType: 'venue' } }); } catch (e) { /* ignore */ } }
+    render(`🚌 ${b.text} ` + (S.settings.mode === 'auto' ? 'Siis vajuta Jätka.' : 'Siis vajuta Järgmine.'));
+    return true;
+  }
+
   /** Back to the current address after scrolling away; nothing is checked again. */
   function jumpToCurrent() {
     const cur = S.current;
@@ -1611,6 +1776,7 @@
         if (d.color !== 'green') { logEvent(rec, d.color, `jäi sulle: ${d.text}`); continue; }
         try { const text = await applyAndLink(rec, d, true); setProgress(rec.adr_id, 'added'); logEvent(rec, 'green', text); added++; }
         catch (e) { logEvent(rec, 'red', `viga: ${e.message || e}`); console.warn(SCRIPT_NAME, e); }
+        if (S.pauseAfter) { S.running = false; pauseForCheck(); return; }
       }
     } finally {
       S.running = false;
@@ -1685,6 +1851,7 @@
         S.current.applied = true;
         setProgress(S.current.rec.adr_id, 'added');
         logEvent(S.current.rec, 'green', text);
+        if (S.pauseAfter) { pauseForCheck(); break; }
         render();
         await sleep(CFG.autoPause);
       }
@@ -1859,6 +2026,7 @@
           <wz-text-input data-k="offsetEast" type="number" step="0.5" label="Uue majanumbri ja koha nihe idasse (m)" value="${esc(S.settings.offsetEast)}"></wz-text-input>
           <wz-text-input data-k="offsetNorth" type="number" step="0.5" label="…ja põhja (m)" value="${esc(S.settings.offsetNorth)}"></wz-text-input>
           <wz-toggle-switch data-k="autoStopGreen"${S.settings.autoStopGreen ? ' checked' : ''}>Automaatne peatub ka rohelistel (Lisa jätkab ise)</wz-toggle-switch>
+          <wz-toggle-switch data-k="busStops"${S.settings.busStops ? ' checked' : ''}>Lisa talu kõrval olev sama nimega bussipeatus ise (väljas: ainult peatu ja teata)</wz-toggle-switch>
           <wz-toggle-switch data-k="offerMoves"${S.settings.offerMoves ? ' checked' : ''}>Paku olemasolevate RPP-de ja kohtade nihutamist (alati kinnitusega)</wz-toggle-switch>
           <div class="eea-btnrow">${btn('saveSettings', 'Salvesta', 'checkmark', 'primary')}${btn('resetSettlement', 'Lähtesta selle asula edenemine', 'undo', 'text')}</div>
         </details>
@@ -1944,6 +2112,7 @@
       S.settings.offsetEast = parseFloat(val('offsetEast')) || 0;
       S.settings.offsetNorth = parseFloat(val('offsetNorth')) || 0;
       S.settings.offerMoves = !!(pane.querySelector('[data-k="offerMoves"]') || {}).checked;
+      S.settings.busStops = !!(pane.querySelector('[data-k="busStops"]') || {}).checked;
       S.settings.autoStopGreen = !!(pane.querySelector('[data-k="autoStopGreen"]') || {}).checked;
       save('settings', S.settings);
       await loadIndex();
@@ -2083,7 +2252,7 @@
 
   // For tests outside WME.
   if (typeof module !== 'undefined') {
-    module.exports = { hnSwitch, rppSwitch, nextAutoIndex, rememberCity, noteLinkReview, inView, flushProgress, chooseGoogleMatch, linkText, logEvent, logDecision, refreshCurrent, dataQuiet, _dataArrived: () => noteDataArrival(null), apply, placeSpot, entryPoint, normStreet, normCity, normCounty, wantedCity, nearestOnLine, orderQueue, houseKey, evaluate,
+    module.exports = { plusCode, addBusStop, hnSwitch, rppSwitch, nextAutoIndex, rememberCity, noteLinkReview, inView, flushProgress, chooseGoogleMatch, linkText, logEvent, logDecision, refreshCurrent, dataQuiet, _dataArrived: () => noteDataArrival(null), apply, placeSpot, entryPoint, normStreet, normCity, normCounty, wantedCity, nearestOnLine, orderQueue, houseKey, evaluate,
       loadProgress, onSaved, setProgress, _setSdk: s => { sdk = s; }, _state: S };
   }
 })();
