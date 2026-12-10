@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         EE aadressid
 // @namespace    ee-waze-aadressid
-// @version      0.10.4
+// @version      0.10.6
 // @description  Eesti hooneaadresside lisamine WME-sse: majanumbrid, RPP-d ja kohad
 // @match        https://www.waze.com/*editor*
 // @match        https://beta.waze.com/*editor*
@@ -605,7 +605,8 @@
         if (h) {
           const dist = h.geometry ? distance(p, h.geometry.coordinates) : 0;
           return { exact: true, text: `majanumber ${rec.house} on juba tänaval`, kind: 'hn', id: h.id, dist, canMove: false,
-            coords: h.geometry && h.geometry.coordinates };
+            coords: h.geometry && h.geometry.coordinates,
+            stopPoint: h.fractionPoint && h.fractionPoint.coordinates };
         }
         const part = base && !covered && hns.find(x => coversPart(x.number, base));
         if (part) {
@@ -934,6 +935,20 @@
     } catch (e) { return null; }
   }
 
+  /** After adding a house number: moves its stop point to `at` (e.g. where the RPP it replaced had
+   *  its arrival point). WME has just added it, so it is looked up on its segment by number. */
+  async function keepStopPoint(segmentId, number, at) {
+    try {
+      await sleep(300);
+      const hns = await sdk.DataModel.HouseNumbers.fetchHouseNumbers({ segmentIds: [segmentId] });
+      const h = (hns || []).find(x => normNum(x.number) === normNum(number));
+      if (!h) return;
+      sdk.DataModel.HouseNumbers.moveHouseNumberFractionPoint({ houseNumberId: String(h.id), fractionPoint: pointGeom(at) });
+    } catch (e) {
+      console.warn(SCRIPT_NAME, 'stop point not kept', e);
+    }
+  }
+
   function setArrival(venueId, point) {
     sdk.DataModel.Venues.replaceNavigationPoints({
       venueId,
@@ -944,9 +959,18 @@
   function apply(rec, d, opts = {}) {
     const p = [rec.lon, rec.lat];
     if (d.action === 'rppToHn') {
-      // The house number first, then the RPP it replaces.
+      // The house number first, then the RPP it replaces. The RPP's arrival point becomes the
+      // house number's stop point when it lies by the house number's own street.
       sdk.DataModel.HouseNumbers.addHouseNumber({ number: rec.house, point: pointGeom(placeSpot(p)), segmentId: d.segmentId });
+      const nav = (d.existing.navigationPoints || []).find(n => n.isPrimary) || (d.existing.navigationPoints || [])[0];
+      const at = nav && nav.point && nav.point.coordinates;
       sdk.DataModel.Venues.deleteVenue({ venueId: String(d.existing.id) });
+      // Only when that point is next to the house number's own street: a stop point on another
+      // street would attach the house number to that street. It goes onto the street itself.
+      const road = at ? segmentsAround(at, 20)[0] : null;
+      if (road && road.names.some(n => normStreet(n) === normStreet(rec.street))) {
+        keepStopPoint(d.segmentId, rec.house, road.near.point);
+      }
       return null;
     }
     if (d.action === 'tidy') {
@@ -966,6 +990,11 @@
     }
     if (d.action === 'hnToRpp') {
       // The RPP first (it removes itself if its address can't be set), then the old house number.
+      // Its arrival point goes where the house number's stop point was: the same spot along the
+      // same road, 10 m to the house's side as for any RPP.
+      const sp = d.existing.stopPoint;
+      const road = sp ? segmentsAround(sp, 20).find(x => x.seg.geometry && x.seg.geometry.coordinates) : null;
+      if (road) d = { ...d, entry: entryPoint(nearestOnLine(road.seg.geometry.coordinates, sp), placeSpot(p)) };
       const venueId = apply(rec, { ...d, action: 'rpp' }, opts);
       sdk.DataModel.HouseNumbers.deleteHouseNumber({ houseNumberId: String(d.existing.id) });
       return venueId;
