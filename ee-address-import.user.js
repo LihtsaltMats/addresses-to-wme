@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         EE aadressid
 // @namespace    ee-waze-aadressid
-// @version      0.12.0
+// @version      0.12.2
 // @description  Eesti hooneaadresside lisamine WME-sse: majanumbrid, RPP-d ja kohad
 // @match        https://www.waze.com/*editor*
 // @match        https://beta.waze.com/*editor*
@@ -55,6 +55,7 @@
     lockRank: 1,            // shows as level 2 in WME
     dataWait: 10000,        // ms: longest wait for map data after moving
     dataQuiet: 600,         // ms: no map data events for this long = area loaded
+    busStopOffset: 20,      // m: a new bus stop stands this far from the road
   };
 
   // Road types used to find the nearest road: every drivable type – the closest road is the
@@ -1332,6 +1333,21 @@
     }
   }
 
+  /** A point dist metres from the nearest drivable road beside pt, on the side of `towards`
+   *  (the farm). Bus stops stand off the road like other places, so their arrival point does too. */
+  function besideRoad(pt, towards, dist) {
+    const road = segmentsAround(pt, CFG.nearRadius).find(nearRoad);
+    if (!road || !road.near.point) return pt;
+    const P = projector(pt[0], pt[1]);
+    const pts = road.seg.geometry.coordinates.map(c => P.to(c));
+    const a = pts[road.near.i], b = pts[road.near.i + 1];
+    const len = Math.hypot(b[0] - a[0], b[1] - a[1]) || 1;
+    const dx = (b[0] - a[0]) / len, dy = (b[1] - a[1]) / len;
+    const q = road.near.xy, t = P.to(towards);
+    const side = dx * (t[1] - q[1]) - dy * (t[0] - q[0]) >= 0 ? 1 : -1;
+    return P.from([q[0] + side * -dy * dist, q[1] + side * dx * dist]);
+  }
+
   /** Every Google transit stop with exactly this name within LINK_MAX_DIST of p. WME's search box
    *  shows only some of them (Viilupi has three, the search listed one), so Google's nearby search
    *  is asked directly. Returns [{id, at, dist}], or null when it can't be asked. */
@@ -1378,10 +1394,13 @@
       return `lähedal on bussipeatus „${rec.short}”, Waze'is pole`;
     }
     const city = findCity(rec, segmentsAround(pt, CFG.nearRadius), true);
-    const venueId = String(sdk.DataModel.Venues.addVenue({ category: 'BUS_STATION', geometry: pointGeom(pt) }));
+    // Not on the road: 20 m off it, on the farm's side (the arrival point then comes 10 m off).
+    const spot = besideRoad(pt, [rec.lon, rec.lat], CFG.busStopOffset);
+    const venueId = String(sdk.DataModel.Venues.addVenue({ category: 'BUS_STATION', geometry: pointGeom(spot) }));
+    let arrival = null;
     try {
       sdk.DataModel.Venues.updateVenue({ venueId, name, lockRank: CFG.lockRank });
-      const arrival = arrivalFor(pt);
+      arrival = arrivalFor(spot);
       if (arrival) setArrival(venueId, arrival.entry);
       if (!city.error) {
         sdk.DataModel.Venues.updateAddress({ venueId, addressData: placeAddress({ city: city.name, cityObj: city.city }, { streetName: '' }, rec) });
@@ -1400,7 +1419,10 @@
     }
     sdk.Editing.setSelection({ selection: { ids: [venueId], objectType: 'venue' } });
     const links = linked === stops.length ? `${linked} Google linki` : `Google linke ${linked}/${stops.length}`;
-    S.pauseAfter = { lon: pt[0], lat: pt[1], venueId, text: `Lisatud „${name}” (${links})` + ' – kontrolli.' };
+    S.pauseAfter = { lon: spot[0], lat: spot[1], venueId, text: `Lisatud „${name}” (${links})` + ' – kontrolli.' };
+    // Its own line in "Viimati tehtud", with its own dot on the map.
+    logEvent({ adr_id: `${rec.adr_id}-bus`, short: name, lon: spot[0], lat: spot[1] }, 'green',
+      `bussipeatus talu „${rec.short}” kõrval (${links})` + (arrival ? '' : ', sissepääsuta – teed ei leitud'));
     return `lisatud „${name}” (${links})`;
   }
 
@@ -1623,6 +1645,9 @@
 
   async function go() {
     const cur = S.current;
+    // In auto mode "Järgmine" (after you checked a stop, e.g. a new bus stop) carries the run on.
+    const done = !cur || cur.applied || !cur.decision || !ACTIONS.has(cur.decision.action);
+    if (done && S.settings.mode === 'auto' && !S.running) return runAuto();
     if (!cur) return show(nextIndex(S.pos));
     if (!cur.applied && cur.decision && ACTIONS.has(cur.decision.action) && await refreshCurrent()) return null;
     const d = cur.decision;
@@ -1818,7 +1843,7 @@
     S.pauseAfter = null;
     try { sdk.Map.setMapCenter({ lonLat: { lon: b.lon, lat: b.lat }, zoomLevel: CFG.zoom }); } catch (e) { /* ignore */ }
     if (b.venueId) { try { sdk.Editing.setSelection({ selection: { ids: [String(b.venueId)], objectType: 'venue' } }); } catch (e) { /* ignore */ } }
-    render(`🚌 ${b.text} ` + (S.settings.mode === 'auto' ? 'Siis vajuta Jätka.' : 'Siis vajuta Järgmine.'));
+    render(`🚌 ${b.text} ` + (S.settings.mode === 'auto' ? 'Siis vajuta Jätka või Järgmine – töö jätkub.' : 'Siis vajuta Järgmine.'));
     return true;
   }
 
