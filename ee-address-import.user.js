@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         EE aadressid
 // @namespace    ee-waze-aadressid
-// @version      0.11.9
+// @version      0.12.0
 // @description  Eesti hooneaadresside lisamine WME-sse: majanumbrid, RPP-d ja kohad
 // @match        https://www.waze.com/*editor*
 // @match        https://beta.waze.com/*editor*
@@ -57,8 +57,10 @@
     dataQuiet: 600,         // ms: no map data events for this long = area loaded
   };
 
-  // Road types used to find the nearest road: no freeways or ramps.
-  const NEAREST_ROAD_TYPES = new Set([1, 2, 6, 7, 8, 17, 20, 22]);
+  // Road types used to find the nearest road: every drivable type – the closest road is the
+  // closest road, freeway or ramp included. Not walking paths, railways, runways or ferries.
+  const NEAREST_ROAD_TYPES = new Set([1, 2, 3, 4, 6, 7, 8, 17, 20, 22]);
+  const nearRoad = s => NEAREST_ROAD_TYPES.has(s.seg.roadType);
   // Road types that can carry an address's street name. Of the walking paths only the routable
   // one counts (type 5, "End point path": navigation can end on it), so a pedestrian street such
   // as Hariduse in Viljandi is the address's own street. Walkways (9) and non-routable paths (10)
@@ -628,7 +630,7 @@
    */
   /** Arrival point for a place standing at pt: next to the nearest drivable road, on pt's side. */
   function arrivalFor(pt) {
-    const road = segmentsAround(pt, CFG.nearRadius).find(s => NEAREST_ROAD_TYPES.has(s.seg.roadType));
+    const road = segmentsAround(pt, CFG.nearRadius).find(nearRoad);
     return road ? { entry: entryPoint(road.near, pt), road: road.names[0] || 'nimetu' } : null;
   }
 
@@ -743,7 +745,7 @@
     const force = !!opts.force || asRpp;
     const p = [rec.lon, rec.lat];
     const nearby = segmentsAround(p, CFG.nearRadius);
-    const roads = nearby.filter(s => NEAREST_ROAD_TYPES.has(s.seg.roadType));
+    const roads = nearby.filter(nearRoad);
     const nearest = roads[0] || null;
 
     if (rec.kind === 'street') {
@@ -1015,7 +1017,7 @@
       // Only when the road nearest to the house is its own street; when another road is nearer
       // (often why it becomes an RPP), the arrival point goes to that road as for any new RPP.
       const sp = d.existing.stopPoint;
-      const nearestRoad = segmentsAround(p, CFG.nearRadius).find(x => NEAREST_ROAD_TYPES.has(x.seg.roadType));
+      const nearestRoad = segmentsAround(p, CFG.nearRadius).find(nearRoad);
       const ownIsNearest = nearestRoad && nearestRoad.names.some(n => normStreet(n) === normStreet(rec.street));
       const road = sp && ownIsNearest ? segmentsAround(sp, 20).find(x => x.seg.geometry && x.seg.geometry.coordinates) : null;
       if (road) d = { ...d, entry: entryPoint(nearestOnLine(road.seg.geometry.coordinates, sp), placeSpot(p)) };
@@ -1127,9 +1129,11 @@
     if (!g) return Promise.resolve(null);
     const svc = new g.PlacesService(document.createElement('div'));
     return new Promise(resolve => {
+      // Google sometimes stops answering (too many lookups in a row): give up after 8 s.
+      const timer = setTimeout(() => resolve(null), 8000);
       try {
-        svc.getDetails({ placeId, fields: ['types', 'geometry', 'plus_code'] }, (place, status) => resolve(status === 'OK' ? place : null));
-      } catch (e) { resolve(null); }
+        svc.getDetails({ placeId, fields: ['types', 'geometry', 'plus_code'] }, (place, status) => { clearTimeout(timer); resolve(status === 'OK' ? place : null); });
+      } catch (e) { clearTimeout(timer); resolve(null); }
     });
   }
 
@@ -1157,6 +1161,37 @@
    * With leaveOpen, an unclear search stays open with the name typed in.
    */
   let lastGoogleMatch = null;
+
+  /**
+   * Adds Google links to a place directly, by Google id, the way WME does when you pick a search
+   * result – no search box. Uses WME's own code (not the script toolkit), so if WME changes it
+   * this returns null and the search box is used instead. Returns how many links were added.
+   */
+  function linkDirect(venueId, placeIds) {
+    try {
+      const W = pageWindow.W, req = pageWindow.require;
+      if (!W || !req) return null;
+      const UpdateObject = req('Waze/Action/UpdateObject');
+      const venue = W.model.venues.getObjectById(venueId);
+      if (!UpdateObject || !venue) return null;
+      // WME's link object type, taken from any linked place on the map.
+      const sample = (venue.attributes.externalProviderIDs || [])[0]
+        || (Object.values(W.model.venues.objects).find(v => (v.attributes.externalProviderIDs || []).length) || { attributes: {} })
+          .attributes.externalProviderIDs?.[0];
+      if (!sample) return null;
+      const Link = sample.constructor;
+      const have = venue.attributes.externalProviderIDs || [];
+      const idOf = l => (l.attributes ? l.attributes.uuid : l.uuid);
+      const add = [...new Set(placeIds)].filter(id => id && !have.some(l => idOf(l) === id)).map(id => new Link({ uuid: id }));
+      if (!add.length) return 0;
+      W.model.actionManager.add(new UpdateObject(venue, { externalProviderIDs: [...have, ...add] }));
+      const now = (sdk.DataModel.Venues.getById({ venueId }) || {}).externalProviderIds || [];
+      return add.filter(l => now.includes(idOf(l))).length;
+    } catch (e) {
+      console.warn(SCRIPT_NAME, 'direct Google link failed', e);
+      return null;
+    }
+  }
 
   async function linkGoogle(venueId, name, p, leaveOpen, rec) {
     lastGoogleMatch = null;
@@ -1189,11 +1224,18 @@
       const m = chooseGoogleMatch(candidates);
       lastGoogleMatch = m;
       if (m.pick) {
-        m.pick.el.click();
-        await sleep(500);
-        m.alsoLinked = 0;
-        for (const c of m.also || []) {
-          if (await linkGoogleTo(venueId, name, c, false)) m.alsoLinked++;
+        const direct = linkDirect(venueId, [m.pick.id, ...(m.also || []).map(c => c.id)]);
+        if (direct !== null) {
+          m.alsoLinked = Math.max(0, direct - 1);
+          field.value = '';
+          field.dispatchEvent(new Event('input', { bubbles: true, composed: true }));
+        } else {
+          m.pick.el.click();
+          await sleep(500);
+          m.alsoLinked = 0;
+          for (const c of m.also || []) {
+            if (await linkGoogleTo(venueId, name, c, false)) m.alsoLinked++;
+          }
         }
       } else if (!leaveOpen) {
         field.value = '';
@@ -1290,11 +1332,37 @@
     }
   }
 
+  /** Every Google transit stop with exactly this name within LINK_MAX_DIST of p. WME's search box
+   *  shows only some of them (Viilupi has three, the search listed one), so Google's nearby search
+   *  is asked directly. Returns [{id, at, dist}], or null when it can't be asked. */
+  function sameNamedStops(name, p) {
+    const g = pageWindow.google && pageWindow.google.maps && pageWindow.google.maps.places;
+    if (!g) return Promise.resolve(null);
+    return new Promise(resolve => {
+      setTimeout(() => resolve(null), 8000);
+      try {
+        const svc = new g.PlacesService(document.createElement('div'));
+        svc.nearbySearch({ location: new pageWindow.google.maps.LatLng(p[1], p[0]), radius: LINK_MAX_DIST, keyword: name, type: 'transit_station' },
+          (res, status) => {
+            if (status !== 'OK' && status !== 'ZERO_RESULTS') return resolve(null);
+            resolve((res || []).filter(x => normStreet(x.name) === normStreet(name) && x.geometry && x.geometry.location).map(x => {
+              const at = [x.geometry.location.lng(), x.geometry.location.lat()];
+              return { id: x.place_id, at, dist: distance(p, at) };
+            }));
+          });
+      } catch (e) { resolve(null); }
+    });
+  }
+
   /** Adds the bus stop for a farm's Google result, unless it is in Waze already. Returns a history
    *  text, or null when nothing was added. */
   async function addBusStop(rec, m) {
-    if (!m || !m.transit || !m.transit.length) return null;
-    const stops = m.transit.filter(c => c.at);
+    // Stops from the search box, plus the ones only Google's nearby search knows.
+    const stops = ((m && m.transit) || []).filter(c => c.at);
+    const more = await sameNamedStops(rec.short, [rec.lon, rec.lat]);
+    for (const c of more || []) {
+      if (!stops.some(x => x.id === c.id || distance(x.at, c.at) < 2)) stops.push(c);
+    }
     if (!stops.length) return null;
     const pt = [stops.reduce((a, c) => a + c.at[0], 0) / stops.length, stops.reduce((a, c) => a + c.at[1], 0) / stops.length];
     const name = `${rec.short} bussipeatus`;
@@ -1313,6 +1381,8 @@
     const venueId = String(sdk.DataModel.Venues.addVenue({ category: 'BUS_STATION', geometry: pointGeom(pt) }));
     try {
       sdk.DataModel.Venues.updateVenue({ venueId, name, lockRank: CFG.lockRank });
+      const arrival = arrivalFor(pt);
+      if (arrival) setArrival(venueId, arrival.entry);
       if (!city.error) {
         sdk.DataModel.Venues.updateAddress({ venueId, addressData: placeAddress({ city: city.name, cityObj: city.city }, { streetName: '' }, rec) });
       }
@@ -1321,9 +1391,12 @@
       throw e;
     }
     // Every direction's Google stop is linked to the one Waze place, nearest first.
-    let linked = 0;
-    for (const st of stops.slice().sort((a, b) => a.dist - b.dist)) {
-      if (await linkGoogleTo(venueId, rec.short, st)) linked++;
+    let linked = linkDirect(venueId, stops.map(st => st.id));
+    if (linked === null) {
+      linked = 0;
+      for (const st of stops.slice().sort((a, b) => a.dist - b.dist)) {
+        if (await linkGoogleTo(venueId, rec.short, st)) linked++;
+      }
     }
     sdk.Editing.setSelection({ selection: { ids: [venueId], objectType: 'venue' } });
     const links = linked === stops.length ? `${linked} Google linki` : `Google linke ${linked}/${stops.length}`;
