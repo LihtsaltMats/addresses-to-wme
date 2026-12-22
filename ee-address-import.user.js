@@ -120,6 +120,11 @@
     return `${y}-${m}-${day}`;
   }
 
+  function formatEtDate(iso) {
+    const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(String(iso || ''));
+    return m ? `${m[3]}.${m[2]}.${m[1]}` : String(iso || '');
+  }
+
   const CFG = {
     zoom: 18,
     nearRadius: 200,        // m: segments considered around an address
@@ -3361,7 +3366,7 @@
         S.sharedResetAt = newResetAt;
         S.progressDirty = false;
         S.justMarkedGreen = true;
-        render(`„${area.settlement}” märgitud roheliseks (${today}).`);
+        render(`„${area.settlement}” märgitud roheliseks (${formatEtDate(today)}).`);
       }
       return res;
     } catch (err) {
@@ -3504,7 +3509,7 @@
     try {
       S.index = await fetchJson('index.json');
       invalidateTrackerCounts();
-      render(`Andmed: väljavõte ${S.index.extract_date}, ${S.index.total} aadressi.`);
+      render(`Andmed: väljavõte ${formatEtDate(S.index.extract_date)}, ${S.index.total} aadressi.`);
     } catch (e) {
       render(`Andmeid ei saanud: ${e.message}`);
     }
@@ -3651,7 +3656,7 @@
       if (prog && (prog.done > 0 || prog.skipped > 0)) {
         return `◐ ${st} (${prog.done + prog.skipped}/${prog.total || cnt})`;
       }
-      return `○ ${st} (${cnt})`;
+      return `⚪ ${st} (${cnt})`;
     };
     // Native select supports type-ahead search and opens at the selected item (wz-select does not).
     const select = (k, label, list, sel, fmt) =>
@@ -3684,7 +3689,7 @@
         + filterBtn('all', 'Kõik')
         + filterBtn('changed', `🟡 Muudatused${allCounts && allCounts.changed ? ` (${allCounts.changed})` : ''}`)
         + filterBtn('yellow', '🟡 Kollased')
-        + filterBtn('unmarked', '○ Tegemata')
+        + filterBtn('unmarked', '⚪ Tegemata')
         + '</div>'
       : '';
 
@@ -4288,7 +4293,7 @@
   if (typeof module !== 'undefined') {
     module.exports = { plusCode, addBusStop, hnSwitch, rppSwitch, nextAutoIndex, rememberCity, noteLinkReview, inView, flushProgress, chooseGoogleMatch, linkText, logEvent, logDecision, refreshCurrent, dataQuiet, _dataArrived: () => noteDataArrival(null), apply, placeSpot, entryPoint, normStreet, normCity, normCounty, wantedCity, nearestOnLine, orderQueue, houseKey, evaluate,
       parseDeepLinkHash, encodeDeltaIds, decodeDeltaIds, asulaKey, pendingChangesFor, settlementMatchesFilter, areaCounts, filteredAreaLists, mergeSharedProgress, buildChangedQueue, nextWorkSettlement, deleteExisting, pushSharedProgress, resetSharedProgress, markAreaGreen, loadTrackerData, invalidateTrackerCounts,
-      drawCurrent, drawLog, clearCurrentLayer, refreshUnsaved, go, acceptGreenInView, convertRppToHn, addAsRpp, normalizeShortcutKeys,
+      drawCurrent, drawLog, clearCurrentLayer, refreshUnsaved, go, acceptGreenInView, convertRppToHn, addAsRpp, normalizeShortcutKeys, formatEtDate,
       loadProgress, onSaved, setProgress, _setSdk: s => { sdk = s; }, _state: S };
   }
 })();
