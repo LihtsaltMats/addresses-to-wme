@@ -388,6 +388,7 @@
       cells: {},                          // asulaKey -> "A2"
       statuses: {},                       // asulaKey -> "default" | "yellow" | "green"
       dates: {},                          // asulaKey -> "YYYY-MM-DD"
+      stale: {},                          // asulaKey -> true (previously green, downgraded by ADS-Bot)
       progress: {},                       // asulaKey -> { done, skipped, total, updatedAt }
       changesSummary: null,
       monthCache: {},
@@ -464,7 +465,7 @@
     }
     const key = asulaKey(county, municipality, settlement);
     const status = S.tracker.statuses[key] || 'default';
-    if (status !== 'yellow') {
+    if (status !== 'yellow' || !S.tracker.stale[key]) {
       return empty;
     }
     const list = summary.by_settlement[key];
@@ -3086,16 +3087,22 @@
     if (hasCells && liveRes.status === 'fulfilled' && liveRes.value && liveRes.value.ok && liveRes.value.cells) {
       const liveCells = liveRes.value.cells;
       const liveDates = liveRes.value.dates || {};
+      const liveStale = (liveRes.value.stale && typeof liveRes.value.stale === 'object') ? liveRes.value.stale : {};
       const statuses = {};
       const dates = {};
+      const stale = {};
       for (const [key, cell] of Object.entries(S.tracker.cells)) {
         statuses[key] = liveCells[cell] || 'default';
         if (liveDates[cell]) {
           dates[key] = liveDates[cell];
         }
+        if (statuses[key] === 'yellow' && liveStale[cell]) {
+          stale[key] = true;
+        }
       }
       S.tracker.statuses = statuses;
       S.tracker.dates = dates;
+      S.tracker.stale = stale;
       S.tracker.progress = (liveRes.value.progress && typeof liveRes.value.progress === 'object')
         ? liveRes.value.progress
         : {};
@@ -3318,6 +3325,10 @@
     }
     const area = { ...S.activeArea };
     const key = settlementKey(area);
+    if (S.queueMode === 'changes' && !S.tracker.stale[key]) {
+      render('Ainult muudatused ei muuda seda asulat roheliseks – kasuta täisasula laadimist (Laadi).');
+      return null;
+    }
     const cell = S.tracker.cells[key];
     if (!cell) {
       render('Sellel asulal puudub tabeli lahter.');
@@ -3341,6 +3352,7 @@
       }
       S.tracker.statuses[key] = 'green';
       S.tracker.dates[key] = today;
+      delete S.tracker.stale[key];
       delete S.tracker.progress[key];
       invalidateTrackerCounts();
       const newResetAt = res.updatedAt || new Date().toISOString();
@@ -3680,7 +3692,9 @@
     const queueIdSet = new Set(S.queue.map(r => r.adr_id));
     const activeMissing = missing.filter(([, ids]) => ids.some(id => queueIdSet.has(id)));
     const activeKey = activeAreaKey();
-    const canMarkGreen = queueFinished && activeKey && !S.justMarkedGreen && !activeMissing.length && unsaved === 0 && added === 0
+    const changesCanMarkGreen = S.queueMode === 'full' || Boolean(S.tracker.stale[activeKey]);
+    const canMarkGreen = queueFinished && activeKey && !S.justMarkedGreen && !activeMissing.length
+      && unsaved === 0 && added === 0 && changesCanMarkGreen
       && Boolean((S.settings.trackerPin || '').trim()) && Boolean(S.tracker.cells[activeKey]);
     const nextSett = queueFinished ? nextWorkSettlement() : null;
     let finishActions = '';
@@ -3692,6 +3706,8 @@
         parts.push('<div class="eea-sub">Salvestamata lisamisi ei kinnitatud – salvesta või laadi asula uuesti.</div>');
       } else if (activeMissing.length > 0 && !S.justMarkedGreen) {
         parts.push('<div class="eea-sub">Lahenda selle asula puuduvad tänavad enne kaardil roheliseks märkimist.</div>');
+      } else if (!changesCanMarkGreen && !S.justMarkedGreen) {
+        parts.push('<div class="eea-sub">Ainult muudatused ei muuda seda asulat roheliseks – kasuta täisasula laadimist (Laadi).</div>');
       }
       if (canMarkGreen) {
         parts.push(btn('markGreen', 'Märgi kaardil roheliseks', 'checkmark', 'primary', S.trackerBusy));
