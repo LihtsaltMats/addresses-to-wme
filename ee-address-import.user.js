@@ -413,6 +413,8 @@
     unsaved: 0,
     running: false,
     stop: false,
+    pickerOpen: false,
+    drawerTab: null,                      // 'log' | 'review' | 'settings' | null
   };
 
   let targetLockRank = CFG.lockRank;
@@ -676,6 +678,18 @@
       S.progressDirty = true;
       progressVersion++;
       pruneMissing(confirmedIds);
+    }
+    // WME reassigns temporary IDs on save: drop venue and unsaved-segment HN handles; switch saved-segment HNs to fetch lookup.
+    for (const e of S.log) {
+      if (e.created?.kind === 'venue') {
+        e.created = null;
+      } else if (e.created?.kind === 'hn') {
+        if (!(e.created.segmentId > 0)) {
+          e.created = null;
+        } else {
+          e.created.id = null;
+        }
+      }
     }
     if (S.progressKey) {
       save(S.progressKey, S.progress);
@@ -1047,7 +1061,15 @@
         const h = hns.find(x => normNum(x.number) === normNum(rec.house));
         if (h) {
           const dist = h.geometry ? distance(p, h.geometry.coordinates) : 0;
+          const hnSeg = h.segmentId != null ? streetSegs.find(s => s.seg.id === h.segmentId)?.seg : null;
+          let onStreetRoad = false;
+          if (hnSeg) {
+            onStreetRoad = STREET_ROAD_TYPES.has(hnSeg.roadType);
+          } else {
+            onStreetRoad = streetSegs.some(s => STREET_ROAD_TYPES.has(s.seg.roadType));
+          }
           return { exact: true, text: `majanumber ${rec.house} on juba tänaval`, kind: 'hn', id: h.id, dist, canMove: false,
+            onStreetRoad,
             coords: h.geometry && h.geometry.coordinates,
             stopPoint: h.fractionPoint && h.fractionPoint.coordinates };
         }
@@ -1056,7 +1078,9 @@
           covered = { exact: true, covered: true, kind: 'hn', id: part.id, dist: 0, canMove: false,
             text: `kuulub aadressi ${rec.street} ${base} alla (majanumber ${part.number} on olemas) – eraldi pole vaja` };
         }
-      } catch (e) { /* no house numbers loaded */ }
+      } catch (_err) {
+        // No house numbers loaded for these segments.
+      }
     }
     return covered || loose;
   }
@@ -1187,15 +1211,15 @@
   }
 
   async function evaluateDeleted(rec, p, nearby) {
-    let own = [];
+    let ownNamed = [];
     let aliases = null;
     if (rec.kind === 'street') {
       const want = normStreet(rec.street);
-      own = nearby.filter(s => STREET_ROAD_TYPES.has(s.seg.roadType) && s.names.some(n => normStreet(n) === want));
-      const allSegs = own.length ? own : await segmentsAround(p, 0);
+      ownNamed = nearby.filter(s => s.names.some(n => normStreet(n) === want));
+      const allSegs = ownNamed.length ? ownNamed : await segmentsAround(p, 0);
       aliases = streetAliases(want, allSegs);
     }
-    const found = await findExisting(rec, p, own, aliases);
+    const found = await findExisting(rec, p, ownNamed, aliases);
     if (!found || !found.exact || found.covered) {
       return {
         color: 'grey',
@@ -1324,10 +1348,12 @@
 
     if (rec.kind === 'street') {
       const want = normStreet(rec.street);
-      const own = nearby.filter(s => STREET_ROAD_TYPES.has(s.seg.roadType) && s.names.some(n => normStreet(n) === want));
+      const carries = s => s.names.some(n => normStreet(n) === want);
+      // Any named segment (including non-drivable types like Runway/Taxiway) can hold existing house numbers.
+      const ownNamed = nearby.filter(carries);
+      const own = ownNamed.filter(s => STREET_ROAD_TYPES.has(s.seg.roadType));
       let wide = null;
       const allSegs = () => wide || (wide = segmentsAround(p, 0));
-      const carries = s => s.names.some(n => normStreet(n) === want);
       if (opts.asHn) {
         const seg = own[0] || (await allSegs()).find(carries);
         if (!seg) {
@@ -1340,8 +1366,8 @@
       }
       let found = null;
       if (!force) {
-        const aliases = streetAliases(want, nearby.some(carries) ? nearby : await allSegs());
-        found = await findExisting(rec, p, own, aliases);
+        const aliases = streetAliases(want, ownNamed.length ? nearby : await allSegs());
+        found = await findExisting(rec, p, ownNamed, aliases);
       }
       if (found && !found.exact && found.kind === 'venue' && await canVenue(found.id, 'EDIT_PROPERTIES')) {
         const named = own[0] || (await allSegs()).find(carries);
@@ -1357,7 +1383,7 @@
           }
         }
       }
-      if (found && found.exact && found.kind === 'hn' && !found.covered) {
+      if (found && found.exact && found.kind === 'hn' && !found.covered && found.onStreetRoad) {
         const would = await decideStreetPlacement(rec, p, nearby, roads, nearest, own, allSegs, { asRpp: false, force: true });
         if (would.action === 'rpp') {
           return {
@@ -1473,47 +1499,47 @@
     return a;
   }
 
-  /**
-   * Adds a house number and, when `at` is given, moves its stop point there using the
-   * data-model event id (unsaved house numbers are absent from server fetches).
-   */
-  async function addHouseNumberKeepingStop(args, at) {
+  /** Adds a house number, returns its local WME ID from data-model events, and optionally moves its stop point. */
+  async function addHouseNumberWithId(args, at = null) {
     let off = null;
     let timer = null;
     let resolveId = null;
-    const waitForId = at ? new Promise(resolve => { resolveId = resolve; }) : null;
-    if (at) {
-      try {
-        off = sdk.Events.on({ eventName: 'wme-data-model-objects-added', eventHandler: e => {
-          if (e && e.dataModelName === 'segmentHouseNumbers' && e.objectIds && e.objectIds.length) {
-            resolveId(String(e.objectIds[e.objectIds.length - 1]));
-          }
-        } });
-      } catch (_err) {
-        off = null;
-      }
+    const waitForId = new Promise(resolve => { resolveId = resolve; });
+    try {
+      off = sdk.Events.on({ eventName: 'wme-data-model-objects-added', eventHandler: e => {
+        if (e && e.dataModelName === 'segmentHouseNumbers' && e.objectIds && e.objectIds.length) {
+          resolveId(String(e.objectIds[e.objectIds.length - 1]));
+        }
+      } });
+    } catch (_err) {
+      off = null;
     }
     try {
       await sdk.DataModel.HouseNumbers.addHouseNumber(args);
-      if (!at || !off) {
-        return;
+      if (!off) {
+        return null;
       }
       const newId = await Promise.race([
         waitForId,
-        new Promise(resolve => { timer = setTimeout(() => resolve(null), 1500); }),
+        new Promise(resolve => { timer = setTimeout(() => resolve(null), at ? 1500 : 300); }),
       ]);
       if (!newId) {
-        console.warn(SCRIPT_NAME, 'stop point not kept: new house number not seen');
-        return;
+        if (at) {
+          console.warn(SCRIPT_NAME, 'stop point not kept: new house number not seen');
+        }
+        return null;
       }
-      try {
-        await sdk.DataModel.HouseNumbers.moveHouseNumberFractionPoint({
-          houseNumberId: newId,
-          fractionPoint: pointGeom(at),
-        });
-      } catch (e) {
-        console.warn(SCRIPT_NAME, 'stop point not kept', e);
+      if (at) {
+        try {
+          await sdk.DataModel.HouseNumbers.moveHouseNumberFractionPoint({
+            houseNumberId: newId,
+            fractionPoint: pointGeom(at),
+          });
+        } catch (e) {
+          console.warn(SCRIPT_NAME, 'stop point not kept', e);
+        }
       }
+      return newId;
     } finally {
       clearTimeout(timer);
       if (off) {
@@ -1552,7 +1578,7 @@
       const road = at ? await nearestSegment(at, 20) : null;
       const roadNames = road ? (await segmentNames(road.seg.id)).names : [];
       const keep = road && roadNames.some(n => normStreet(n) === normStreet(rec.street)) ? road.near.point : null;
-      await addHouseNumberKeepingStop({ number: rec.house, point: pointGeom(placeSpot(p)), segmentId: d.segmentId }, keep);
+      await addHouseNumberWithId({ number: rec.house, point: pointGeom(placeSpot(p)), segmentId: d.segmentId }, keep);
       await sdk.DataModel.Venues.deleteVenue({ venueId: String(d.existing.id) });
       return null;
     }
@@ -1605,8 +1631,7 @@
       return venueId;
     }
     if (opts.asHouseNumber && d.hnAlt) {
-      await sdk.DataModel.HouseNumbers.addHouseNumber({ number: rec.house, point: pointGeom(placeSpot(p)), segmentId: d.hnAlt.segmentId });
-      return null;
+      return addHouseNumberWithId({ number: rec.house, point: pointGeom(placeSpot(p)), segmentId: d.hnAlt.segmentId });
     }
     if (d.action === 'fixStreet') {
       const venueId = String(d.existing.id);
@@ -1628,8 +1653,7 @@
       return null;
     }
     if (d.action === 'hn') {
-      await sdk.DataModel.HouseNumbers.addHouseNumber({ number: rec.house, point: pointGeom(placeSpot(p)), segmentId: d.segmentId });
-      return null;
+      return addHouseNumberWithId({ number: rec.house, point: pointGeom(placeSpot(p)), segmentId: d.segmentId });
     }
     if (d.action === 'rpp' || d.action === 'venue') {
       const venueId = await createVenueWithRollback(
@@ -2023,7 +2047,8 @@
     const links = linked === stops.length ? `${linked} Google linki` : `Google linke ${linked}/${stops.length}`;
     S.pauseAfter = { lon: spot[0], lat: spot[1], venueId, text: `Lisatud „${name}” (${links}) – kontrolli.` };
     logEvent({ adr_id: `${rec.adr_id}-bus`, short: name, lon: spot[0], lat: spot[1] }, 'green',
-      `bussipeatus talu „${rec.short}” kõrval (${links})` + (arrival ? '' : ', sissepääsuta – teed ei leitud'));
+      `bussipeatus talu „${rec.short}” kõrval (${links})` + (arrival ? '' : ', sissepääsuta – teed ei leitud'),
+      { kind: 'venue', id: String(venueId) });
     return `lisatud „${name}” (${links})`;
   }
 
@@ -2061,11 +2086,11 @@
 
   /**
    * Remembers what happened to an address, with the reason, so nothing the script does on its own
-   * goes unexplained: shown in "Viimati tehtud" and as a small dot on the map.
+   * goes unexplained: shown in "Ajalugu" and as a small dot on the map.
    */
-  function logEvent(rec, color, text) {
+  function logEvent(rec, color, text, created = null) {
     S.log = S.log.filter(e => e.adr_id !== rec.adr_id);
-    S.log.push({ adr_id: rec.adr_id, short: rec.short, lon: rec.lon, lat: rec.lat, color, text });
+    S.log.push({ adr_id: rec.adr_id, short: rec.short, lon: rec.lon, lat: rec.lat, color, text, created, progressKey: S.progressKey });
     if (S.log.length > LOG_MAX) {
       S.log.shift();
     }
@@ -2407,12 +2432,12 @@
         return 'next';
       }
       const pKey = S.progressKey;
-      const text = await applyAndLink(cur.rec, d, false);
+      const { text, created } = await applyAndLink(cur.rec, d, false);
       cur.applied = true;
       if (S.progressKey === pKey) {
         setProgress(cur.rec.adr_id, 'added');
       }
-      logEvent(cur.rec, 'green', text);
+      logEvent(cur.rec, 'green', text, created);
       await refreshUnsaved(false);
       if (S.current !== cur) {
         return null;
@@ -2448,9 +2473,15 @@
   async function applyAndLink(rec, d, auto) {
     const id = await apply(rec, d, { auto });
     await rememberCity(rec, d);
+    let created = null;
+    if ((d.action === 'venue' || d.action === 'rpp') && id) {
+      created = { kind: 'venue', id: String(id) };
+    } else if (d.action === 'hn') {
+      created = { kind: 'hn', id: id ? String(id) : null, segmentId: d.segmentId, number: rec.house };
+    }
     const needsLink = (d.action === 'venue') || (d.action === 'tidy' && d.fix.google);
     if (!needsLink || !id) {
-      return d.text;
+      return { text: d.text, created };
     }
     const linked = await linkGoogle(id, rec.short, [rec.lon, rec.lat], !auto, rec);
     let bus = null;
@@ -2467,7 +2498,7 @@
         // Ignore clear-selection failure.
       }
     }
-    return [d.text, linked ? linked.text : null, bus].filter(Boolean).join('; ');
+    return { text: [d.text, linked ? linked.text : null, bus].filter(Boolean).join('; '), created };
   }
 
   async function forceAdd() {
@@ -2487,12 +2518,12 @@
       cur.decision = fresh;
       void drawCurrent(cur.rec, fresh);
       const pKey = S.progressKey;
-      const text = await applyAndLink(cur.rec, fresh, false);
+      const { text, created } = await applyAndLink(cur.rec, fresh, false);
       cur.applied = true;
       if (S.progressKey === pKey) {
         setProgress(cur.rec.adr_id, 'added');
       }
-      logEvent(cur.rec, 'green', `lisatud käsitsi: ${text}`);
+      logEvent(cur.rec, 'green', `lisatud käsitsi: ${text}`, created);
       await refreshUnsaved(false);
       if (S.current !== cur) {
         return null;
@@ -2507,7 +2538,7 @@
 
   function hnSwitch(cur) {
     const d = cur && cur.decision;
-    if (!d || cur.applied || cur.rec.kind !== 'street' || d.action === 'rppToHn') {
+    if (!d || cur.applied || cur.rec.kind !== 'street' || cur.rec._change === 'deleted' || d.action === 'rppToHn') {
       return null;
     }
     const e = d.existing;
@@ -2575,12 +2606,13 @@
       }
       const d = cur.decision;
       const pKey = S.progressKey;
-      await apply(cur.rec, d, { asHouseNumber: true });
+      const hnId = await apply(cur.rec, d, { asHouseNumber: true });
       cur.applied = true;
       if (S.progressKey === pKey) {
         setProgress(cur.rec.adr_id, 'added');
       }
-      logEvent(cur.rec, 'green', `majanumber tänavale ${d.hnAlt.street} (RPP asemel)`);
+      logEvent(cur.rec, 'green', `majanumber tänavale ${d.hnAlt.street} (RPP asemel)`,
+        { kind: 'hn', id: hnId ? String(hnId) : null, segmentId: d.hnAlt.segmentId, number: cur.rec.house });
       await refreshUnsaved(false);
       if (S.current !== cur) {
         return null;
@@ -2592,7 +2624,7 @@
 
   function rppSwitch(cur) {
     const d = cur && cur.decision;
-    if (!d || cur.applied || cur.rec.kind !== 'street') {
+    if (!d || cur.applied || cur.rec.kind !== 'street' || cur.rec._change === 'deleted') {
       return null;
     }
     if (d.action === 'hn') {
@@ -2625,14 +2657,15 @@
       }
       const d = how === 'convert' ? { ...rpp, action: 'hnToRpp', existing: cur.decision.existing } : rpp;
       const pKey = S.progressKey;
-      await apply(cur.rec, d);
+      const venueId = await apply(cur.rec, d);
       await rememberCity(cur.rec, rpp);
       cur.applied = true;
       cur.decision = d;
       if (S.progressKey === pKey) {
         setProgress(cur.rec.adr_id, 'added');
       }
-      logEvent(cur.rec, 'green', how === 'convert' ? `majanumber muudetud RPP-ks: ${rpp.text}` : rpp.text);
+      const created = how === 'new' && venueId ? { kind: 'venue', id: String(venueId) } : null;
+      logEvent(cur.rec, 'green', how === 'convert' ? `majanumber muudetud RPP-ks: ${rpp.text}` : rpp.text, created);
       await refreshUnsaved(false);
       if (S.current !== cur) {
         return null;
@@ -2761,39 +2794,156 @@
     void drawCurrent(cur.rec, cur.decision);
   }
 
-  function markExists() {
-    if (S.running || editBusy) {
+  function skip() {
+    if (S.running || editBusy || !S.current) {
       return null;
     }
-    if (S.current) {
-      setProgress(S.current.rec.adr_id, 'exists');
-      logEvent(S.current.rec, 'grey', 'märgitud olemasolevaks');
-    }
+    setProgress(S.current.rec.adr_id, 'skipped');
+    logEvent(S.current.rec, 'grey', 'jäetud vahele');
     return show(nextIndex(S.pos));
   }
 
-  function skip() {
-    if (S.running || editBusy) {
-      return null;
+  function prevBackIndex() {
+    for (let i = S.pos - 1; i >= 0; i--) {
+      const st = S.progress[S.queue[i].adr_id];
+      if (st !== 'done' && st !== 'added') {
+        return i;
+      }
     }
-    if (S.current) {
-      setProgress(S.current.rec.adr_id, 'skipped');
-      logEvent(S.current.rec, 'grey', 'jäetud vahele');
-    }
-    return show(nextIndex(S.pos));
+    return -1;
   }
 
   function back() {
     if (S.running || editBusy) {
       return null;
     }
-    for (let i = S.pos - 1; i >= 0; i--) {
-      const st = S.progress[S.queue[i].adr_id];
-      if (st !== 'done' && st !== 'added') {
-        return show(i);
+    const i = prevBackIndex();
+    return i >= 0 ? show(i) : null;
+  }
+
+  function deleteLoggedObject(adrId) {
+    return runEdit(async () => {
+      const entry = S.log.find(e => String(e.adr_id) === String(adrId));
+      if (!entry?.created) {
+        return null;
       }
-    }
-    return null;
+      if (entry.created.kind === 'venue') {
+        let venue = await sdk.DataModel.Venues.getById({ venueId: entry.created.id });
+        if (!venue) {
+          await moveTo(entry, true);
+          if (!entry.created) {
+            render('Koht salvestati – kustuta see kaardilt käsitsi.');
+            return null;
+          }
+          venue = await sdk.DataModel.Venues.getById({ venueId: entry.created.id });
+        }
+        if (!venue) {
+          render('Kohta ei leitud kaardilt (võib olla juba kustutatud).');
+          return null;
+        }
+        if (!(await canVenue(entry.created.id, 'DELETE'))) {
+          render('Koha kustutamiseks puudub õigus.');
+          return null;
+        }
+        await sdk.DataModel.Venues.deleteVenue({ venueId: entry.created.id });
+      } else {
+        const spot = placeSpot([entry.lon, entry.lat]);
+        const findNearestHn = async () => {
+          try {
+            const hns = await sdk.DataModel.HouseNumbers.fetchHouseNumbers({ segmentIds: [entry.created.segmentId] });
+            const matches = (hns || []).filter(x => normNum(x.number) === normNum(entry.created.number));
+            if (!matches.length) {
+              return null;
+            }
+            return matches.reduce((best, cur) => {
+              const bestDist = best.geometry?.coordinates ? distance(spot, best.geometry.coordinates) : Infinity;
+              const curDist = cur.geometry?.coordinates ? distance(spot, cur.geometry.coordinates) : Infinity;
+              return curDist < bestDist ? cur : best;
+            });
+          } catch (_err) {
+            return null;
+          }
+        };
+
+        let deleted = false;
+        if (entry.created.id) {
+          try {
+            await sdk.DataModel.HouseNumbers.deleteHouseNumber({ houseNumberId: entry.created.id });
+            deleted = true;
+          } catch (_err) {
+            await moveTo(entry, true);
+            if (!entry.created) {
+              render('Majanumber salvestati uuele segmendile – kustuta see kaardilt käsitsi.');
+              return null;
+            }
+            if (entry.created.id) {
+              await sdk.DataModel.HouseNumbers.deleteHouseNumber({ houseNumberId: entry.created.id });
+              deleted = true;
+            }
+          }
+        }
+        if (!deleted) {
+          let hn = await findNearestHn();
+          if (!hn) {
+            await moveTo(entry, true);
+            if (!entry.created) {
+              render('Majanumbrit ei leitud kaardilt (võib olla juba kustutatud).');
+              return null;
+            }
+            hn = await findNearestHn();
+          }
+          if (!hn) {
+            render('Majanumbrit ei leitud kaardilt (võib olla juba kustutatud).');
+            return null;
+          }
+          try {
+            await sdk.DataModel.HouseNumbers.deleteHouseNumber({ houseNumberId: String(hn.id) });
+          } catch (_err) {
+            await moveTo(entry, true);
+            if (!entry.created) {
+              render('Majanumbrit ei leitud kaardilt (võib olla juba kustutatud).');
+              return null;
+            }
+            const freshHn = await findNearestHn();
+            if (!freshHn) {
+              render('Majanumbrit ei leitud kaardilt (võib olla juba kustutatud).');
+              return null;
+            }
+            await sdk.DataModel.HouseNumbers.deleteHouseNumber({ houseNumberId: String(freshHn.id) });
+          }
+        }
+      }
+
+      S.log = S.log.filter(e => e !== entry);
+      void drawLog();
+      if (S.linkReview.some(e => String(e.adr_id) === String(entry.adr_id))) {
+        S.linkReview = S.linkReview.filter(e => String(e.adr_id) !== String(entry.adr_id));
+        save('linkReview', S.linkReview);
+      }
+      if (!entry.progressKey || entry.progressKey === S.progressKey) {
+        if (S.progress[entry.adr_id] !== undefined) {
+          delete S.progress[entry.adr_id];
+          if (S.progressKey) {
+            save(S.progressKey, S.progress);
+          }
+          S.progressDirty = true;
+          progressVersion++;
+        }
+      } else {
+        const stored = load(entry.progressKey, {});
+        if (stored[entry.adr_id] !== undefined) {
+          delete stored[entry.adr_id];
+          save(entry.progressKey, stored);
+        }
+      }
+      if (S.current && String(S.current.rec.adr_id) === String(entry.adr_id)) {
+        S.current.applied = false;
+        await refreshCurrent();
+      }
+      await refreshUnsaved(false);
+      render(`Kustutatud Waze'ist: ${entry.short}.`);
+      return null;
+    }, 'Kustutamine ebaõnnestus');
   }
 
   async function saveLimitReached() {
@@ -2852,14 +3002,14 @@
             continue;
           }
           try {
-            const text = await applyAndLink(rec, d, true);
+            const { text, created } = await applyAndLink(rec, d, true);
             if (S.progressKey === startKey) {
               setProgress(rec.adr_id, 'added');
             }
             if (S.current && S.current.rec.adr_id === rec.adr_id) {
               S.current.applied = true;
             }
-            logEvent(rec, 'green', text);
+            logEvent(rec, 'green', text, created);
             added++;
           } catch (e) {
             logEvent(rec, 'red', `viga: ${e.message || e}`);
@@ -2981,13 +3131,13 @@
           render('Peatatud: vaata üle ja vajuta Lisa – töö jätkub ise.');
           break;
         }
-        const text = await applyAndLink(cur.rec, d, true);
+        const { text, created } = await applyAndLink(cur.rec, d, true);
         cur.applied = true;
         if (S.progressKey !== startKey) {
           break;
         }
         setProgress(cur.rec.adr_id, 'added');
-        logEvent(cur.rec, 'green', text);
+        logEvent(cur.rec, 'green', text, created);
         await refreshUnsaved(false);
         if (S.pauseAfter) {
           await pauseForCheck();
@@ -3257,6 +3407,20 @@
     }
   }
 
+  function clearLocalSettlementProgress() {
+    for (const r of S.queue) {
+      delete S.progress[r.adr_id];
+    }
+    if (S.progressKey) {
+      save(S.progressKey, S.progress);
+    }
+    S.progressDirty = false;
+    S.pos = -1;
+    S.current = null;
+    void clearCurrentLayer();
+    S.justMarkedGreen = false;
+  }
+
   async function resetSharedProgress() {
     if (S.trackerBusy) {
       return null;
@@ -3295,18 +3459,8 @@
       delete S.tracker.progress[key];
       saveProgressMeta(area, res.resetAt || '');
       if (stillActive) {
-        for (const r of S.queue) {
-          delete S.progress[r.adr_id];
-        }
         S.sharedResetAt = res.resetAt || '';
-        S.progressDirty = false;
-        S.pos = -1;
-        S.current = null;
-        void clearCurrentLayer();
-        if (S.progressKey) {
-          save(S.progressKey, S.progress);
-        }
-        S.justMarkedGreen = false;
+        clearLocalSettlementProgress();
         render('Jagatud ja kohalik edenemine lähtestatud.');
       }
       return res;
@@ -3320,7 +3474,7 @@
   }
 
   async function markAreaGreen() {
-    if (S.trackerBusy) {
+    if (S.trackerBusy || S.running || editBusy) {
       return null;
     }
     const pin = (S.settings.trackerPin || '').trim();
@@ -3331,7 +3485,7 @@
     const area = { ...S.activeArea };
     const key = settlementKey(area);
     if (S.queueMode === 'changes' && !S.tracker.stale[key]) {
-      render('Ainult muudatused ei muuda seda asulat roheliseks – kasuta täisasula laadimist (Laadi).');
+      render('Ainult muudatused ei muuda seda asulat roheliseks – kasuta täisasula laadimist (Laadi täis).');
       return null;
     }
     const cell = S.tracker.cells[key];
@@ -3428,6 +3582,7 @@
   function activateQueue(area, queueMode, recs, allMuniRecs) {
     S.adsKeys = new Set(allMuniRecs.filter(r => r.kind === 'street').map(r => `${normStreet(r.street)}|${normNum(r.house)}`));
     S.activeArea = area;
+    S.pickerOpen = false;
     S.queueMode = queueMode;
     S.progressDirty = false;
     S.justMarkedGreen = false;
@@ -3581,44 +3736,83 @@
 
   const icon = name => `<i class="w-icon w-icon-${name}"></i>`;
   const btn = (action, label, iconName, color = 'secondary', disabled = false) =>
-    `<wz-button data-a="${action}" color="${color}" size="sm"${disabled ? ' disabled' : ''}>${icon(iconName)} ${label}</wz-button>`;
+    `<button type="button" class="eea-btn eea-btn-${color}" data-a="${action}"${disabled ? ' disabled' : ''}>${icon(iconName)} <span>${label}</span></button>`;
+
+  const PRIMARY_META = {
+    move: ['Nihuta', 'location-update-fill'],
+    fixStreet: ['Paranda tänav', 'map-edit'],
+    hnToRpp: ['RPP-ks', 'home'],
+    rppToHn: ['Majanumbriks', 'road'],
+    tidy: ['Korrasta', 'toolbox'],
+  };
 
   function primaryButton(cur, color, disabled = false) {
-    const label = primaryLabel(cur);
-    const iconName = { 'Lisa': 'checkmark', 'Nihuta': 'location-update-fill', 'Paranda tänav': 'map-edit', 'Muuda RPP-ks': 'home',
-      'Muuda majanumbriks': 'road', 'Korrasta': 'toolbox' }[label] || 'chevron-right';
+    const d = cur && cur.decision;
+    let label = 'Järgmine';
+    let iconName = 'chevron-right';
+    if (d && !cur.applied && ACTIONS.has(d.action)) {
+      [label, iconName] = PRIMARY_META[d.action] || ['Lisa', 'checkmark'];
+    }
     return btn('go', label, iconName, color, disabled);
   }
 
-  function render(msg) {
-    if (msg !== undefined) {
-      message = msg;
+  function canMarkAreaGreen(queueFinished, activeMissingCount) {
+    const activeKey = activeAreaKey();
+    if (!queueFinished || !activeKey || S.justMarkedGreen || activeMissingCount > 0) {
+      return false;
     }
-    if (!pane) {
+    if (S.tracker.statuses[activeKey] === 'green') {
+      return false;
+    }
+    const added = S.queue.filter(r => S.progress[r.adr_id] === 'added').length;
+    if ((S.unsaved || 0) > 0 || added > 0) {
+      return false;
+    }
+    const changesCanMarkGreen = S.queueMode === 'full' || Boolean(S.tracker.stale[activeKey]);
+    return changesCanMarkGreen && Boolean((S.settings.trackerPin || '').trim()) && Boolean(S.tracker.cells[activeKey]);
+  }
+
+  async function loadArea(area, preferChanges) {
+    if (!area) {
       return;
     }
-    // Defer redraw while the user interacts with a select or text input inside our pane.
-    const focused = document.activeElement;
-    if (focused && (focused.tagName === 'SELECT' || focused.tagName === 'WZ-TEXT-INPUT' || focused.tagName === 'INPUT') && pane.contains(focused)) {
-      if (!blurRenderPending) {
-        blurRenderPending = true;
-        focused.addEventListener('blur', () => {
-          if (panePointerDown) {
-            deferBlurUntilPointerUp = true;
-            return;
-          }
-          blurRenderPending = false;
-          setTimeout(() => render(), 0);
-        }, { once: true });
-      }
-      return;
+    const { county, municipality, settlement } = area;
+    const useChanges = preferChanges && pendingChangesFor(county, municipality, settlement).total > 0;
+    if (useChanges) {
+      await loadChangesForSettlement(county, municipality, settlement);
+    } else {
+      await loadSettlement(county, municipality, settlement);
     }
-    const openPanels = new Set();
-    for (const el of pane.querySelectorAll('details[data-panel]')) {
-      if (el.open) {
-        openPanels.add(el.dataset.panel);
+  }
+
+  function renderPicker(busy) {
+    if (S.activeArea && !S.pickerOpen) {
+      const activeKey = activeAreaKey();
+      const status = S.tracker.loaded ? (S.tracker.statuses[activeKey] || 'default') : '';
+      let dot = '';
+      if (status === 'green') {
+        dot = '🟢 ';
+      } else if (status === 'yellow') {
+        dot = '🟡 ';
+      } else if (status) {
+        dot = '⚪ ';
       }
+      const activePend = pendingChangesFor(S.activeArea.county, S.activeArea.municipality, S.activeArea.settlement);
+      const shortCounty = (S.activeArea.county || '').replace(/ maakond$/, ' mk');
+      const pendTag = activePend.total > 0 ? ` <span class="eea-muted">(+${activePend.total})</span>` : '';
+      const reloadAttrs = busy ? ' disabled' : ' title="Laadi uuesti"';
+      return `<div class="eea-area-bar">`
+        + `<div class="eea-area-info">`
+        + `<div class="eea-area-name">${dot}${esc(S.activeArea.settlement)}${pendTag}</div>`
+        + `<div class="eea-area-sub">${esc(S.activeArea.municipality)} · ${esc(shortCounty)}</div>`
+        + `</div>`
+        + `<div class="eea-area-acts">`
+        + `<button type="button" class="eea-mini-btn" data-a="reloadActive" aria-label="Laadi uuesti"${reloadAttrs}>${icon('refresh')}</button>`
+        + `<button type="button" class="eea-mini-btn" data-a="togglePicker"${busy ? ' disabled' : ''}>Muuda</button>`
+        + `</div>`
+        + `</div>`;
     }
+
     const last = load('last', {});
     const { counties, munis, setts } = filteredAreaLists(last);
     const fmtCounty = mk => {
@@ -3658,12 +3852,226 @@
       }
       return `⚪ ${st} (${cnt})`;
     };
-    // Native select supports type-ahead search and opens at the selected item (wz-select does not).
     const select = (k, label, list, sel, fmt) =>
       `<label class="eea-select"><span>${label}</span><select data-k="${k}"${list.length ? '' : ' disabled'}>`
       + `<option value=""${sel ? '' : ' selected'}>Vali…</option>`
       + list.map(v => `<option value="${esc(v)}"${v === sel ? ' selected' : ''}>${esc(fmt ? fmt(v) : v)}</option>`).join('') + '</select></label>';
 
+    const selectedSett = last.settlement && setts.includes(last.settlement) ? last.settlement : '';
+    let selPend = { total: 0 };
+    if (last.county && last.municipality && selectedSett) {
+      selPend = pendingChangesFor(last.county, last.municipality, selectedSett);
+    }
+    const allCounts = S.tracker.loaded ? areaCounts('', '') : null;
+    const curFilter = S.settings.areaFilter || 'all';
+    const filterBtn = (val, label) =>
+      `<button type="button" class="eea-chip${curFilter === val ? ' active' : ''}" data-filter="${val}" aria-pressed="${curFilter === val}">${label}</button>`;
+    let filterBar = '';
+    if (S.tracker.loaded) {
+      const changedLabel = `🟡 Muudatused${allCounts?.changed ? ` (${allCounts.changed})` : ''}`;
+      filterBar = `<div class="eea-filter-bar" role="group" aria-label="Asulate filter">`
+        + filterBtn('all', 'Kõik')
+        + filterBtn('changed', changedLabel)
+        + filterBtn('yellow', '🟡 Kollased')
+        + filterBtn('unmarked', '⚪ Tegemata')
+        + '</div>';
+    }
+    const loadDisabled = busy || !selectedSett;
+    let loadBtns = btn('load', 'Laadi', 'refresh', 'primary', loadDisabled);
+    if (selPend.total > 0) {
+      loadBtns = `<div class="eea-grid2">${btn('load', 'Laadi täis', 'refresh', 'secondary', loadDisabled)}${btn('loadChanges', `Muudatused (+${selPend.total})`, 'alert-warning', 'primary', loadDisabled)}</div>`;
+    }
+    const closeBtn = S.activeArea
+      ? `<button type="button" class="eea-text-btn" data-a="togglePicker"${busy ? ' disabled' : ''}>Sulge ✕</button>`
+      : '';
+    return `<div class="eea-area">`
+      + `<div class="eea-area-head"><span>Vali asula</span>${closeBtn}</div>`
+      + filterBar
+      + select('county', 'Maakond', counties, last.county, fmtCounty)
+      + select('municipality', 'Omavalitsus', munis, last.municipality, fmtMuni)
+      + select('settlement', 'Asula', setts, selectedSett, fmtSett)
+      + loadBtns
+      + `</div>`;
+  }
+
+  function renderControls(cur, mode, busy) {
+    const canSkip = Boolean(cur) && !busy;
+    const canBack = !busy && prevBackIndex() >= 0;
+    const skipBtn = btn('skip', 'Jäta vahele', 'chevron-double-right', 'secondary', !canSkip);
+    const row2 = mode === 'view'
+      ? `<div class="eea-grid2">${skipBtn}${primaryButton(cur, 'secondary', busy)}</div>`
+      : `<div class="eea-grid2">${btn('back', 'Tagasi', 'chevron-left', 'secondary', !canBack)}${skipBtn}</div>`;
+
+    let row1 = '';
+    if (S.running) {
+      row1 = btn('stop', 'Peata (Esc)', 'audio-stop-fill', 'primary');
+    } else if (mode === 'auto') {
+      row1 = `<div class="eea-grid2">${btn('auto', cur ? 'Jätka' : 'Käivita', 'audio-play-fill', 'primary', editBusy)}${primaryButton(cur, 'secondary', editBusy)}</div>`;
+    } else if (mode === 'view') {
+      row1 = `<div class="eea-grid2">${btn('accept', 'Lisa vaates', 'checkmark', 'primary', editBusy)}${btn('area', 'Järgmine ala', 'chevron-double-right', 'secondary', editBusy)}</div>`;
+    } else {
+      row1 = primaryButton(cur, 'primary', editBusy);
+    }
+    return `<div class="eea-controls">${row1}${row2}</div>`;
+  }
+
+  function renderCardFooter(cur) {
+    const d = cur?.decision;
+    if (!cur || !d || cur.applied || S.running) {
+      return '';
+    }
+    const abtn = (action, label, iconName, btnColor = 'secondary') => btn(action, label, iconName, btnColor, editBusy);
+    const items = [];
+    if (d.action === 'delete') {
+      items.push(abtn('deleteExisting', "Kustuta Waze'ist", 'trash', 'danger'));
+    }
+    if (d.hnAlt) {
+      items.push(abtn('asHn', `Majanumbriks (${esc(d.hnAlt.street)})`, 'home', 'secondary'));
+    }
+    if (hnSwitch(cur)) {
+      items.push(abtn('asHn', 'Muuda majanumbriks', 'road', 'text'));
+    }
+    const rppMode = rppSwitch(cur);
+    if (rppMode) {
+      items.push(abtn('asRpp', rppMode === 'convert' ? 'Muuda RPP-ks' : 'RPP-ks', 'home', 'text'));
+    }
+    if (d.action === 'held') {
+      items.push(abtn('skipStreet', 'Jäta tänav vahele', 'chevron-double-right', 'text'));
+    }
+    if (cur.rec._change !== 'deleted' && !ACTIONS.has(d.action)) {
+      items.push(abtn('force', 'Lisa käsitsi', 'plus', 'text'));
+    }
+    if (!items.length) {
+      return '';
+    }
+    return `<div class="eea-card-foot">${items.join('')}</div>`;
+  }
+
+  function renderDrawer(missing, activeMissing, busy) {
+    const activeSet = new Set(activeMissing.map(([k]) => k));
+    const otherMissing = missing.filter(([k]) => !activeSet.has(k));
+    const reviewCount = missing.length + S.linkReview.length + S.mismatches.length;
+    const tabBtn = (id, label, alert = false) => {
+      const cls = `eea-tab${S.drawerTab === id ? ' active' : ''}${alert ? ' eea-tab-alert' : ''}`;
+      return `<button type="button" class="${cls}" data-tab="${id}" aria-pressed="${S.drawerTab === id}">${label}</button>`;
+    };
+    const bar = `<div class="eea-tabs" role="group" aria-label="Lisapaneelid">`
+      + tabBtn('log', `Ajalugu${S.log.length ? ` (${S.log.length})` : ''}`)
+      + tabBtn('review', `Tegevused${reviewCount ? ` (${reviewCount})` : ''}`, activeMissing.length > 0)
+      + tabBtn('settings', 'Sätted')
+      + `</div>`;
+
+    if (!S.drawerTab) {
+      return `<div class="eea-drawer">${bar}</div>`;
+    }
+
+    let body = '';
+    if (S.drawerTab === 'log') {
+      const delAttrs = busy ? ' disabled' : ' title="Kustuta Waze\'ist"';
+      const rows = S.log.slice(-25).reverse().map(e => {
+        let delBtn = '';
+        if (e.created) {
+          delBtn = `<button type="button" class="eea-row-del" data-del-log="${esc(e.adr_id)}" aria-label="Kustuta Waze'ist"${delAttrs}>${icon('trash')}</button>`;
+        }
+        return `<div class="eea-log-row">`
+          + `<div class="eea-item eea-link eea-log-${e.color}" data-log="${esc(e.adr_id)}">${icon(STATUS_ICON[e.color] || 'info')} <b>${esc(e.short)}</b> – ${esc(e.text)}</div>`
+          + delBtn
+          + `</div>`;
+      }).join('');
+      body = `<div class="eea-log">${rows || '<div class="eea-sub">Veel pole midagi.</div>'}</div>`;
+    } else if (S.drawerTab === 'review') {
+      const sections = [];
+      if (missing.length) {
+        const activeRows = activeMissing.map(([k, ids]) =>
+          `<div class="eea-item eea-link" data-street="${esc(k)}">${icon('location')} ${esc(k.replace('|', ': '))} – ${ids.length}</div>`
+        ).join('');
+        let otherRows = '';
+        if (otherMissing.length) {
+          otherRows = `<div class="eea-sub eea-other-head">Teistes asulates (${otherMissing.length}):</div>`
+            + otherMissing.map(([k, ids]) => `<div class="eea-item eea-muted">${icon('location')} ${esc(k.replace('|', ': '))} – ${ids.length}</div>`).join('');
+        }
+        sections.push(
+          `<div class="eea-sec">`
+          + `<div class="eea-sec-head"><span>Puuduvad tänavad (${missing.length})</span>`
+          + `<button type="button" class="eea-text-btn" data-a="recheck"${busy ? ' disabled' : ''}>${icon('recheck')} Kontrolli uuesti</button></div>`
+          + activeRows + otherRows
+          + `</div>`
+        );
+      }
+      if (S.linkReview.length) {
+        const rows = S.linkReview.slice().reverse().map(e =>
+          `<div class="eea-item eea-link" data-review="${esc(e.adr_id)}" data-lon="${e.lon}" data-lat="${e.lat}">${icon(e.linked ? 'checkmark' : 'alert-warning')} <b>${esc(e.short)}</b> (${esc(e.settlement || '')}) – ${esc(e.text)}</div>`
+        ).join('');
+        sections.push(
+          `<div class="eea-sec">`
+          + `<div class="eea-sec-head"><span>Google lingid (${S.linkReview.length})</span>`
+          + `<button type="button" class="eea-text-btn" data-a="clearReview">${icon('trash')} Tühjenda</button></div>`
+          + rows
+          + `</div>`
+        );
+      }
+      if (S.mismatches.length) {
+        const rows = S.mismatches.slice(-30).reverse().map(m =>
+          `<div class="eea-item">${esc(m.ads)} ↔ ${esc(m.waze.join(', ') || '–')}</div>`
+        ).join('');
+        sections.push(
+          `<div class="eea-sec">`
+          + `<div class="eea-sec-head"><span>Nimede erinevused (${S.mismatches.length})</span>`
+          + `<span class="eea-sec-acts">`
+          + `<button type="button" class="eea-text-btn" data-a="copy">${icon('copy')} Kopeeri</button>`
+          + `<button type="button" class="eea-text-btn" data-a="clearlog">${icon('trash')} Tühjenda</button>`
+          + `</span></div>`
+          + rows
+          + `</div>`
+        );
+      }
+      body = sections.join('') || '<div class="eea-sub">Pole midagi üle vaadata.</div>';
+    } else if (S.drawerTab === 'settings') {
+      const canResetShared = Boolean((S.settings.trackerPin || '').trim()) && S.activeArea && S.queueMode === 'full';
+      body = `<div class="eea-settings">`
+        + `<wz-text-input data-k="dataUrl" label="Andmete aadress" value="${esc(S.settings.dataUrl)}" placeholder="https://raw.githubusercontent.com/kasutaja/repo/main/data/"></wz-text-input>`
+        + `<wz-text-input data-k="trackerPin" type="password" autocomplete="off" label="Tracker PIN" value="${esc(S.settings.trackerPin)}" placeholder="Toimetaja PIN"></wz-text-input>`
+        + `<div class="eea-offset-grid">`
+        + `<wz-text-input data-k="offsetEast" type="number" step="0.5" label="Nihe itta (m)" value="${esc(S.settings.offsetEast)}"></wz-text-input>`
+        + `<wz-text-input data-k="offsetNorth" type="number" step="0.5" label="Nihe põhja (m)" value="${esc(S.settings.offsetNorth)}"></wz-text-input>`
+        + `</div>`
+        + `<wz-toggle-switch data-k="autoStopGreen"${S.settings.autoStopGreen ? ' checked' : ''}>Peata automaatne ka rohelistel</wz-toggle-switch>`
+        + `<wz-toggle-switch data-k="busStops"${S.settings.busStops ? ' checked' : ''}>Lisa bussipeatused automaatselt</wz-toggle-switch>`
+        + `<wz-toggle-switch data-k="offerMoves"${S.settings.offerMoves ? ' checked' : ''}>Paku olemasolevate nihutamist</wz-toggle-switch>`
+        + `<div class="eea-btnrow">`
+        + btn('saveSettings', 'Salvesta', 'checkmark', 'primary')
+        + btn('resetSettlement', 'Lähtesta aadressid', 'undo', 'text', busy)
+        + (canResetShared ? btn('resetSharedProgress', 'Lähtesta jagatud edenemine', 'trash', 'text', S.trackerBusy || busy) : '')
+        + `</div>`
+        + `</div>`;
+    }
+
+    return `<div class="eea-drawer">${bar}<div class="eea-drawer-body">${body}</div></div>`;
+  }
+
+  function render(msg) {
+    if (msg !== undefined) {
+      message = msg;
+    }
+    if (!pane) {
+      return;
+    }
+    // Defer redraw while the user interacts with a select or text input inside our pane.
+    const focused = document.activeElement;
+    if (focused && (focused.tagName === 'SELECT' || focused.tagName === 'WZ-TEXT-INPUT' || focused.tagName === 'INPUT') && pane.contains(focused)) {
+      if (!blurRenderPending) {
+        blurRenderPending = true;
+        focused.addEventListener('blur', () => {
+          if (panePointerDown) {
+            deferBlurUntilPointerUp = true;
+            return;
+          }
+          blurRenderPending = false;
+          setTimeout(() => render(), 0);
+        }, { once: true });
+      }
+      return;
+    }
     const done = S.queue.filter(r => !pending(r)).length;
     const added = S.queue.filter(r => S.progress[r.adr_id] === 'added').length;
     const cur = S.current;
@@ -3675,169 +4083,132 @@
       ids.some(id => S.progress[id] !== 'done' && S.progress[id] !== 'exists' && S.progress[id] !== 'skipped')
     );
     const color = d ? d.color : 'grey';
-    const radio = (value, label) => `<wz-radio-button name="eea-mode" value="${value}"${mode === value ? ' checked' : ''}>${label}</wz-radio-button>`;
 
-    const selPend = last.county && last.municipality && last.settlement
-      ? pendingChangesFor(last.county, last.municipality, last.settlement)
-      : { total: 0 };
-    const allCounts = S.tracker.loaded ? areaCounts('', '') : null;
-    const curFilter = S.settings.areaFilter || 'all';
-    const filterBtn = (val, label) =>
-      `<button type="button" class="eea-chip${curFilter === val ? ' active' : ''}" data-filter="${val}" aria-pressed="${curFilter === val}">${label}</button>`;
-    const filterBar = S.tracker.loaded
-      ? `<div class="eea-filter-bar" role="group" aria-label="Asulate filter">`
-        + filterBtn('all', 'Kõik')
-        + filterBtn('changed', `🟡 Muudatused${allCounts && allCounts.changed ? ` (${allCounts.changed})` : ''}`)
-        + filterBtn('yellow', '🟡 Kollased')
-        + filterBtn('unmarked', '⚪ Tegemata')
-        + '</div>'
-      : '';
-
-    const queueFinished = S.queue.length > 0 && !S.queue.some(pending);
+    const queueFinished = S.queue.length > 0 && done === S.queue.length;
     const queueIdSet = new Set(S.queue.map(r => r.adr_id));
     const activeMissing = missing.filter(([, ids]) => ids.some(id => queueIdSet.has(id)));
     const activeKey = activeAreaKey();
+    const alreadyGreen = Boolean(activeKey && S.tracker.statuses[activeKey] === 'green');
     const changesCanMarkGreen = S.queueMode === 'full' || Boolean(S.tracker.stale[activeKey]);
-    const canMarkGreen = queueFinished && activeKey && !S.justMarkedGreen && !activeMissing.length
-      && unsaved === 0 && added === 0 && changesCanMarkGreen
-      && Boolean((S.settings.trackerPin || '').trim()) && Boolean(S.tracker.cells[activeKey]);
+    const canMarkGreen = canMarkAreaGreen(queueFinished, activeMissing.length);
     const nextSett = queueFinished ? nextWorkSettlement() : null;
     let finishActions = '';
     if (queueFinished) {
       const parts = [];
-      if (unsaved > 0 && !S.justMarkedGreen) {
-        parts.push('<div class="eea-sub">Salvesta WME-s enne kaardil roheliseks märkimist.</div>');
-      } else if (added > 0 && !S.justMarkedGreen) {
-        parts.push('<div class="eea-sub">Salvestamata lisamisi ei kinnitatud – salvesta või laadi asula uuesti.</div>');
-      } else if (activeMissing.length > 0 && !S.justMarkedGreen) {
-        parts.push('<div class="eea-sub">Lahenda selle asula puuduvad tänavad enne kaardil roheliseks märkimist.</div>');
-      } else if (!changesCanMarkGreen && !S.justMarkedGreen) {
-        parts.push('<div class="eea-sub">Ainult muudatused ei muuda seda asulat roheliseks – kasuta täisasula laadimist (Laadi).</div>');
+      if (!S.justMarkedGreen) {
+        if (!alreadyGreen && unsaved > 0) {
+          parts.push('<div class="eea-sub">Salvesta WME-s enne kaardil roheliseks märkimist.</div>');
+        } else if (unsaved === 0 && added > 0) {
+          parts.push('<div class="eea-sub">Salvestamata lisamisi ei kinnitatud – salvesta või laadi asula uuesti.</div>');
+        } else if (!alreadyGreen && activeMissing.length > 0) {
+          parts.push('<div class="eea-sub">Lahenda selle asula puuduvad tänavad enne kaardil roheliseks märkimist.</div>');
+        } else if (!alreadyGreen && !changesCanMarkGreen) {
+          parts.push('<div class="eea-sub">Ainult muudatused ei muuda seda asulat roheliseks – kasuta täisasula laadimist (Laadi täis).</div>');
+        }
       }
       if (canMarkGreen) {
-        parts.push(btn('markGreen', 'Märgi kaardil roheliseks', 'checkmark', 'primary', S.trackerBusy));
+        parts.push(btn('markGreen', 'Märgi kaardil roheliseks', 'checkmark', 'primary', S.trackerBusy || busy));
       }
       if (nextSett) {
         parts.push(btn('nextSettlement', `Järgmine asula (${esc(nextSett.settlement)})`, 'chevron-double-right', 'secondary', busy));
       }
       if (parts.length) {
-        finishActions = `<div class="eea-btnrow eea-finish">${parts.join('')}</div>`;
+        finishActions = `<div class="eea-finish">${parts.join('')}</div>`;
       }
     }
 
-    let buttons;
-    if (S.running) {
-      buttons = btn('stop', 'Peata (Esc)', 'audio-stop-fill', 'primary');
-    } else {
-      const abtn = (action, label, iconName, btnColor = 'secondary') => btn(action, label, iconName, btnColor, editBusy);
-      const top = mode === 'view' ? abtn('accept', 'Lisa rohelised vaates', 'checkmark-double', 'primary') + abtn('area', 'Järgmine ala', 'chevron-double-right')
-        : mode === 'auto' ? abtn('auto', cur ? 'Jätka' : 'Käivita', 'audio-play-fill', 'primary') : '';
-      buttons = (top ? `<div class="eea-btnrow">${top}</div>` : '')
-        + '<div class="eea-btnrow">'
-        + (mode === 'off' ? abtn('back', 'Tagasi', 'chevron-left', 'text') : '')
-        + abtn('skip', 'Jäta vahele', 'chevron-double-right', 'text')
-        + (cur && cur.rec._change !== 'deleted' ? abtn('exists', 'On olemas', 'location-check-fill', 'text') : '')
-        + (d && !cur.applied && d.action === 'delete' ? abtn('deleteExisting', "Kustuta Waze'ist", 'trash', 'primary') : '')
-        + (d && !cur.applied && d.hnAlt ? abtn('asHn', `Majanumbriks (${esc(d.hnAlt.street)})`, 'home') : '')
-        + (hnSwitch(cur) ? abtn('asHn', 'Muuda majanumbriks', 'road', 'text') : '')
-        + (rppSwitch(cur) ? abtn('asRpp', rppSwitch(cur) === 'convert' ? 'Muuda RPP-ks' : 'RPP-ks', 'home', 'text') : '')
-        + (d && !cur.applied && d.action === 'held' ? abtn('skipStreet', 'Jäta tänav vahele', 'chevron-double-right', 'text') : '')
-        + (d && !cur.applied && cur.rec._change !== 'deleted' && !ACTIONS.has(d.action) ? abtn('force', 'Lisa', 'plus', 'text') : '')
-        + primaryButton(cur, mode === 'off' ? 'primary' : 'secondary', editBusy)
-        + '</div>';
+    let savePill = '';
+    if (unsaved > 0) {
+      const atLimit = unsaved >= CFG.saveEvery;
+      savePill = `<span class="eea-save-pill${atLimit ? ' eea-warn' : ''}">${icon(atLimit ? 'alert-warning' : 'map-edit')} ${unsaved}/${CFG.saveEvery}${atLimit ? '!' : ''}</span>`;
     }
 
-    const changeNote = cur && cur.rec._change === 'renamed' && cur.rec._oldShort
-      ? `<div class="eea-change-note">✏️ Muudetud: ${esc(cur.rec._oldShort)} ➔ ${esc(cur.rec.short)}</div>`
-      : (cur && cur.rec._change === 'deleted' ? '<div class="eea-change-note eea-del">🗑️ ADS-ist kustutatud</div>' : '');
+    let progressHtml = '';
+    if (S.queue.length) {
+      const pct = Math.round((done / S.queue.length) * 100);
+      progressHtml = `<div class="eea-prog-wrap">`
+        + `<div class="eea-meta">`
+        + `<span>${done} / ${S.queue.length} tehtud${S.queueMode === 'changes' ? ' (muudatused)' : ''}${added ? ` · ${added} salvestamata` : ''}</span>`
+        + `<span>${pct}%</span>`
+        + `</div>`
+        + `<div class="eea-prog"><div class="eea-prog-fill${pct === 100 ? ' eea-prog-done' : ''}" style="width:${pct}%"></div></div>`
+        + `</div>`;
+    }
+
+    const modeBtn = (val, label) =>
+      `<button type="button" class="eea-seg-btn${mode === val ? ' active' : ''}" data-mode="${val}" aria-pressed="${mode === val}">${label}</button>`;
+    const modeBar = `<div class="eea-seg" role="group" aria-label="Töörežiim">`
+      + modeBtn('off', 'Käsitsi')
+      + modeBtn('view', 'Vaates')
+      + modeBtn('auto', 'Automaatne')
+      + `</div>`;
+
+    let changeNote = '';
+    if (cur?.rec._change === 'renamed' && cur.rec._oldShort) {
+      changeNote = `<div class="eea-change-note">✏️ Muudetud: ${esc(cur.rec._oldShort)} ➔ ${esc(cur.rec.short)}</div>`;
+    } else if (cur?.rec._change === 'deleted') {
+      changeNote = '<div class="eea-change-note eea-del">🗑️ ADS-ist kustutatud</div>';
+    }
+
+    let cardHtml = '';
+    if (cur) {
+      const tags = [];
+      if (cur.rec.obj_type === 'CU') {
+        tags.push('<span class="eea-tag" title="ADS-is ainult krunt, hoonet pole">krunt</span>');
+      }
+      if (cur.rec.pending) {
+        tags.push('<span class="eea-tag">ootel</span>');
+      }
+      const existingLink = d?.existing
+        ? `<div class="eea-link eea-existing" data-a="selectExisting">${icon('location')} ${d.existing.kind === 'venue' ? 'Vali olemasolev koht' : 'Näita olemasolevat majanumbrit'}</div>`
+        : '';
+      cardHtml = `<div class="eea-card-head">`
+        + `<div class="eea-addr eea-jump" data-a="jump" title="Näita kaardil">${icon(STATUS_ICON[color] || 'info')} ${esc(cur.rec.short)} ${icon('current-location')}</div>`
+        + (tags.length ? `<div class="eea-tags">${tags.join('')}</div>` : '')
+        + `</div>`
+        + changeNote
+        + `<div class="eea-dec">${d ? esc(d.text) : 'Kontrollin…'}</div>`
+        + existingLink
+        + renderCardFooter(cur);
+    } else {
+      let emptyText = 'Vali asula ja vajuta Laadi.';
+      if (queueFinished) {
+        emptyText = 'Kõik selle asula aadressid on üle vaadatud.';
+      } else if (S.activeArea) {
+        if (mode === 'auto') {
+          emptyText = 'Asula on laetud – vajuta Käivita või Järgmine.';
+        } else if (mode === 'view') {
+          emptyText = 'Asula on laetud – vajuta Lisa vaates või Järgmine.';
+        } else {
+          emptyText = 'Asula on laetud – vajuta Järgmine.';
+        }
+      }
+      cardHtml = `<div class="eea-sub">${emptyText}</div>`;
+    }
 
     pane.innerHTML = `
       <div class="eea">
-        <div class="eea-title">${icon('home')} EE aadressid</div>
-        ${filterBar}
-        <div class="eea-area">
-          ${select('county', 'Maakond', counties, last.county, fmtCounty)}
-          ${select('municipality', 'Omavalitsus', munis, last.municipality, fmtMuni)}
-          ${select('settlement', 'Asula', setts, last.settlement, fmtSett)}
-          <div class="eea-btnrow">
-            ${btn('load', 'Laadi', 'refresh', 'secondary', busy)}
-            ${selPend.total > 0 ? btn('loadChanges', `Laadi muudatused (+${selPend.total})`, 'alert-warning', 'secondary', busy) : ''}
-          </div>
+        <div class="eea-header">
+          <div class="eea-title">${icon('home')} EE aadressid</div>
+          ${savePill}
         </div>
-        <div class="eea-meta">
-          ${S.queue.length ? `<span>${done} / ${S.queue.length} tehtud${S.queueMode === 'changes' ? ' (muudatused)' : ''}${added ? ` · ${added} salvestamata` : ''}</span>` : ''}
-          ${unsaved ? `<span class="${unsaved >= CFG.saveEvery ? 'eea-warn' : ''}">${icon(unsaved >= CFG.saveEvery ? 'alert-warning' : 'map-edit')} muudatusi ${unsaved}${unsaved >= CFG.saveEvery ? ' – salvesta!' : ''}</span>` : ''}
-        </div>
-        <wz-radio-group class="eea-modes" layout="vertical">${radio('off', 'Käsitsi')}${radio('view', 'Rohelised vaates')}${radio('auto', 'Automaatne')}</wz-radio-group>
+        ${renderPicker(busy)}
+        ${progressHtml}
+        ${modeBar}
+        ${renderControls(cur, mode, busy)}
         <div class="eea-card eea-${color}">
-          ${cur ? `<div class="eea-addr eea-jump" data-a="jump" title="Näita kaardil">${icon(STATUS_ICON[color] || 'info')} ${esc(cur.rec.short)} ${icon('current-location')}</div>
-                   ${changeNote}
-                   <div class="eea-sub">${esc(cur.rec.settlement || '')} · ${cur.rec.kind === 'street' ? 'tänavaaadress' : 'kohanimi'}${cur.rec.obj_type === 'CU' ? ' · ADS-is ainult krunt, hoonet pole' : ''}${cur.rec.pending ? ' · ootel' : ''}</div>
-                   <div class="eea-dec">${d ? esc(d.text) : 'Kontrollin…'}</div>
-                   ${d && d.existing ? `<div class="eea-link eea-existing" data-a="selectExisting">${icon('location')} ${d.existing.kind === 'venue' ? 'Vali olemasolev koht' : 'Näita olemasolevat majanumbrit'}</div>` : ''}`
-                : `<div class="eea-sub">${queueFinished ? 'Kõik selle asula aadressid on üle vaadatud.' : 'Vali asula, vajuta Laadi ja siis Järgmine.'}</div>`}
+          ${cardHtml}
           ${finishActions}
         </div>
-        <div class="eea-buttons">${buttons}</div>
-        <div class="eea-msg">${esc(message)}</div>
-        <details class="eea-log" data-panel="log"${S.log.length || openPanels.has('log') ? ' open' : ''}><summary>${icon('history')} Viimati tehtud (${S.log.length})</summary>
-          ${S.log.slice(-25).reverse().map(e => `<div class="eea-item eea-link eea-log-${e.color}" data-log="${e.adr_id}">${icon(STATUS_ICON[e.color] || 'info')} <b>${esc(e.short)}</b> – ${esc(e.text)}</div>`).join('') || '<div class="eea-sub">Veel pole midagi.</div>'}
-        </details>
-        <details data-panel="missing"${missing.length || openPanels.has('missing') ? ' open' : ''}><summary>${icon('road')} Puuduvad tänavad (${missing.length})</summary>
-          ${missing.map(([k, ids]) => `<div class="eea-item eea-link" data-street="${esc(k)}">${icon('location')} ${esc(k.replace('|', ': '))} – ${ids.length}</div>`).join('') || '<div class="eea-sub">Pole.</div>'}
-          ${missing.length ? `<div class="eea-btnrow">${btn('recheck', 'Kontrolli uuesti', 'recheck', 'secondary', busy)}</div>` : ''}
-        </details>
-        <details data-panel="review"${openPanels.has('review') ? ' open' : ''}><summary>${icon('location')} Google lingid üle vaadata (${S.linkReview.length})</summary>
-          ${S.linkReview.slice().reverse().map(e => `<div class="eea-item eea-link" data-review="${e.adr_id}" data-lon="${e.lon}" data-lat="${e.lat}">${icon(e.linked ? 'checkmark' : 'alert-warning')} <b>${esc(e.short)}</b> (${esc(e.settlement || '')}) – ${esc(e.text)}</div>`).join('') || '<div class="eea-sub">Pole.</div>'}
-          ${S.linkReview.length ? `<div class="eea-btnrow">${btn('clearReview', 'Tühjenda', 'trash', 'text')}</div>` : ''}
-        </details>
-        <details data-panel="mismatches"${openPanels.has('mismatches') ? ' open' : ''}><summary>${icon('info')} Nimede erinevused (${S.mismatches.length})</summary>
-          ${S.mismatches.slice(-30).reverse().map(m => `<div class="eea-item">${esc(m.ads)} ↔ ${esc(m.waze.join(', ') || '–')}</div>`).join('')}
-          ${S.mismatches.length ? `<div class="eea-btnrow">${btn('copy', 'Kopeeri kõik', 'copy')}${btn('clearlog', 'Tühjenda', 'trash', 'text')}</div>` : ''}
-        </details>
-        <details data-panel="settings"${openPanels.has('settings') ? ' open' : ''}><summary>${icon('settings')} Seaded</summary>
-          <wz-text-input data-k="dataUrl" label="Andmete aadress" value="${esc(S.settings.dataUrl)}"
-            placeholder="https://raw.githubusercontent.com/kasutaja/repo/main/data/"></wz-text-input>
-          <wz-text-input data-k="trackerPin" type="password" autocomplete="off" label="Tracker PIN (valikuline, kaardile ja jagatud edenemiseks)" value="${esc(S.settings.trackerPin)}"
-            placeholder="Toimetaja PIN"></wz-text-input>
-          <wz-text-input data-k="offsetEast" type="number" step="0.5" label="Uue majanumbri ja koha nihe idasse (m)" value="${esc(S.settings.offsetEast)}"></wz-text-input>
-          <wz-text-input data-k="offsetNorth" type="number" step="0.5" label="…ja põhja (m)" value="${esc(S.settings.offsetNorth)}"></wz-text-input>
-          <wz-toggle-switch data-k="autoStopGreen"${S.settings.autoStopGreen ? ' checked' : ''}>Automaatne peatub ka rohelistel (Lisa jätkab ise)</wz-toggle-switch>
-          <wz-toggle-switch data-k="busStops"${S.settings.busStops ? ' checked' : ''}>Lisa talu kõrval olev sama nimega bussipeatus ise (väljas: ainult peatu ja teata)</wz-toggle-switch>
-          <wz-toggle-switch data-k="offerMoves"${S.settings.offerMoves ? ' checked' : ''}>Paku olemasolevate RPP-de ja kohtade nihutamist (alati kinnitusega)</wz-toggle-switch>
-          <div class="eea-btnrow">
-            ${btn('saveSettings', 'Salvesta', 'checkmark', 'primary')}
-            ${btn('resetSettlement', 'Lähtesta kohalik edenemine', 'undo', 'text', busy)}
-            ${(S.settings.trackerPin || '').trim() && S.activeArea && S.queueMode === 'full' ? btn('resetSharedProgress', 'Lähtesta jagatud edenemine', 'trash', 'text', S.trackerBusy || busy) : ''}
-          </div>
-        </details>
+        ${message ? `<div class="eea-msg">${esc(message)}</div>` : ''}
+        ${renderDrawer(missing, activeMissing, busy)}
       </div>`;
   }
 
-  function primaryLabel(cur) {
-    const d = cur && cur.decision;
-    if (!d || cur.applied || !ACTIONS.has(d.action)) {
-      return 'Järgmine';
-    }
-    if (d.action === 'move') {
-      return 'Nihuta';
-    }
-    if (d.action === 'fixStreet') {
-      return 'Paranda tänav';
-    }
-    if (d.action === 'hnToRpp') {
-      return 'Muuda RPP-ks';
-    }
-    if (d.action === 'rppToHn') {
-      return 'Muuda majanumbriks';
-    }
-    if (d.action === 'tidy') {
-      return 'Korrasta';
-    }
-    return 'Lisa';
-  }
-
   async function onClick(ev) {
+    if (ev.target.closest('button:disabled')) {
+      return;
+    }
     const filterChip = ev.target.closest('[data-filter]');
     if (filterChip) {
       S.settings.areaFilter = filterChip.dataset.filter || 'all';
@@ -3845,14 +4216,40 @@
       render();
       return;
     }
+    const modeBtn = ev.target.closest('[data-mode]');
+    if (modeBtn) {
+      const nextMode = modeBtn.dataset.mode;
+      if (nextMode && nextMode !== S.settings.mode) {
+        S.settings.mode = nextMode;
+        S.stop = true;
+        save('settings', S.settings);
+        render();
+      }
+      return;
+    }
+    const tabBtn = ev.target.closest('[data-tab]');
+    if (tabBtn) {
+      const nextTab = tabBtn.dataset.tab || null;
+      S.drawerTab = S.drawerTab === nextTab ? null : nextTab;
+      render();
+      return;
+    }
     const a = ev.target.closest('[data-a]');
     const street = ev.target.closest('[data-street]');
     const review = ev.target.closest('[data-review]');
     if (review) {
+      if (S.running || editBusy) {
+        return;
+      }
       await sdk.Map.setMapCenter({ lonLat: { lon: Number(review.dataset.lon), lat: Number(review.dataset.lat) }, zoomLevel: CFG.zoom });
       S.linkReview = S.linkReview.filter(e => String(e.adr_id) !== review.dataset.review);
       save('linkReview', S.linkReview);
       render('Koht kaardil – kontrolli Google linki.');
+      return;
+    }
+    const delLog = ev.target.closest('[data-del-log]');
+    if (delLog) {
+      await deleteLoggedObject(delLog.dataset.delLog);
       return;
     }
     const logged = ev.target.closest('[data-log]');
@@ -3883,7 +4280,16 @@
     }
     const act = a.dataset.a;
     const val = k => (pane.querySelector(`[data-k="${k}"]`) || {}).value || '';
-    if (act === 'load') {
+    if (act === 'togglePicker') {
+      if (S.activeArea && !S.running && !editBusy) {
+        S.pickerOpen = !S.pickerOpen;
+        render();
+      }
+    } else if (act === 'reloadActive') {
+      if (S.activeArea && !S.running && !editBusy) {
+        await loadArea(S.activeArea, S.queueMode === 'changes');
+      }
+    } else if (act === 'load') {
       if (!val('settlement')) {
         return;
       }
@@ -3896,23 +4302,13 @@
     } else if (act === 'markGreen') {
       await markAreaGreen();
     } else if (act === 'nextSettlement') {
-      const nxt = nextWorkSettlement();
-      if (nxt) {
-        const useChanges = S.queueMode === 'changes' && pendingChangesFor(nxt.county, nxt.municipality, nxt.settlement).total > 0;
-        if (useChanges) {
-          await loadChangesForSettlement(nxt.county, nxt.municipality, nxt.settlement);
-        } else {
-          await loadSettlement(nxt.county, nxt.municipality, nxt.settlement);
-        }
-      }
+      await loadArea(nextWorkSettlement(), S.queueMode === 'changes');
     } else if (act === 'deleteExisting') {
       await deleteExisting();
     } else if (act === 'go') {
       await go();
     } else if (act === 'skip') {
       await skip();
-    } else if (act === 'exists') {
-      await markExists();
     } else if (act === 'jump') {
       await jumpToCurrent();
     } else if (act === 'asHn') {
@@ -3972,17 +4368,7 @@
       if (S.running || editBusy) {
         return;
       }
-      for (const r of S.queue) {
-        delete S.progress[r.adr_id];
-      }
-      if (S.progressKey) {
-        save(S.progressKey, S.progress);
-      }
-      S.progressDirty = false;
-      S.pos = -1;
-      S.current = null;
-      void clearCurrentLayer();
-      S.justMarkedGreen = false;
+      clearLocalSettlementProgress();
       render('Kohalik edenemine lähtestatud.');
     } else if (act === 'resetSharedProgress') {
       if (S.running || editBusy) {
@@ -3994,16 +4380,6 @@
 
   function onChange(ev) {
     const k = ev.target.dataset && ev.target.dataset.k;
-    if (ev.target.name === 'eea-mode' || (ev.target.getAttribute && ev.target.getAttribute('name') === 'eea-mode')) {
-      if (!ev.target.checked) {
-        return;
-      }
-      S.settings.mode = ev.target.value;
-      S.stop = true;
-      save('settings', S.settings);
-      render();
-      return;
-    }
     if (k === 'county' || k === 'municipality' || k === 'settlement') {
       const last = load('last', {});
       last[k] = ev.target.value;
@@ -4021,14 +4397,56 @@
   }
 
   const CSS = `
-    .eea { font-size: 13px; color: var(--content_default); display: flex; flex-direction: column; gap: 10px; padding-bottom: 12px; }
-    .eea .w-icon { font-size: 16px; vertical-align: -3px; }
+    .eea { font-size: 13px; color: var(--content_default); display: flex; flex-direction: column; gap: 8px; padding-block-end: 12px; }
+    .eea .w-icon { font-size: 15px; vertical-align: -2px; }
+    .eea-header { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
     .eea-title { font-size: 16px; font-weight: 600; color: var(--content_default); }
-    .eea-area { display: flex; flex-direction: column; gap: 6px; }
-    .eea-area wz-button { align-self: flex-start; }
-    .eea-meta { display: flex; flex-wrap: wrap; gap: 4px 12px; color: var(--content_p2); font-size: 12px; }
-    .eea-warn { color: var(--alarming_variant); font-weight: 600; }
-    .eea-modes { display: block; }
+    .eea-save-pill { font-size: 11px; padding: 2px 8px; border-radius: 999px; background: var(--surface_default);
+      border: 1px solid var(--hairline); color: var(--content_p2); white-space: nowrap; }
+    .eea button:disabled { opacity: 0.4; cursor: default; text-decoration: none; }
+    .eea-warn { color: var(--alarming_variant); border-color: var(--alarming); font-weight: 600; }
+    .eea-area-bar { display: flex; align-items: center; justify-content: space-between; gap: 8px;
+      background: var(--surface_default); border: 1px solid var(--hairline); border-radius: 8px; padding: 7px 10px; }
+    .eea-area-info { min-width: 0; flex: 1; }
+    .eea-area-name { font-size: 13px; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .eea-area-sub { font-size: 11px; color: var(--content_p2); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .eea-area-acts { display: flex; align-items: center; gap: 4px; flex-shrink: 0; }
+    .eea-mini-btn { font: inherit; font-size: 12px; padding: 4px 8px; border-radius: 999px; cursor: pointer;
+      border: 1px solid var(--hairline_strong, #c5c9cc); background: var(--background_default); color: var(--content_default);
+      display: inline-flex; align-items: center; justify-content: center; line-height: 1.2; }
+    .eea-text-btn { font: inherit; font-size: 11px; padding: 0; border: 0; background: transparent;
+      color: var(--primary_variant); cursor: pointer; display: inline-flex; align-items: center; gap: 2px; }
+    .eea-text-btn:hover:not(:disabled) { text-decoration: underline; }
+    .eea-area { display: flex; flex-direction: column; gap: 6px; background: var(--surface_default);
+      border: 1px solid var(--hairline); border-radius: 8px; padding: 8px 10px; }
+    .eea-area-head { display: flex; align-items: center; justify-content: space-between; font-size: 12px; font-weight: 600; }
+    .eea-prog-wrap { display: flex; flex-direction: column; gap: 4px; }
+    .eea-meta { display: flex; align-items: center; justify-content: space-between; gap: 8px; color: var(--content_p2); font-size: 12px; }
+    .eea-prog { width: 100%; height: 5px; border-radius: 999px; background: var(--surface_default);
+      border: 1px solid var(--hairline); overflow: hidden; }
+    .eea-prog-fill { height: 100%; border-radius: 999px; background: var(--primary, #0075e3); }
+    .eea-prog-fill.eea-prog-done { background: var(--safe); }
+    .eea-seg { display: grid; grid-template-columns: repeat(3, 1fr); border: 1px solid var(--hairline_strong, #c5c9cc);
+      border-radius: 8px; overflow: hidden; }
+    .eea-seg-btn { font: inherit; font-size: 12px; padding: 5px 4px; border: 0; cursor: pointer; text-align: center;
+      background: var(--background_default); color: var(--content_p1); white-space: nowrap; }
+    .eea-seg-btn + .eea-seg-btn { border-inline-start: 1px solid var(--hairline); }
+    .eea-seg-btn.active { background: var(--primary, #0075e3); color: var(--on_primary, #ffffff); }
+    .eea-btn { font: inherit; font-size: 12px; font-weight: 500; padding: 6px 10px; border-radius: 999px; cursor: pointer;
+      border: 1px solid transparent; display: inline-flex; align-items: center; justify-content: center; gap: 4px;
+      line-height: 1.25; white-space: nowrap; min-width: 0; }
+    .eea-btn span { overflow: hidden; text-overflow: ellipsis; }
+    .eea-btn-primary { background: var(--primary, #0075e3); color: var(--on_primary, #ffffff); }
+    .eea-btn-secondary { background: var(--surface_default); color: var(--primary_variant); border-color: var(--hairline); }
+    .eea-btn-secondary:hover:not(:disabled) { background: var(--background_variant, var(--surface_default)); filter: brightness(0.96); }
+    .eea-card .eea-btn-secondary, .eea-area .eea-btn-secondary { background: var(--background_default); border-color: var(--hairline_strong, #c5c9cc); }
+    .eea-btn-danger { background: var(--alarming); color: #ffffff; }
+    .eea-btn-primary:hover:not(:disabled), .eea-btn-danger:hover:not(:disabled) { filter: brightness(0.93); }
+    .eea-btn-text { background: transparent; color: var(--primary_variant); padding: 4px 6px; }
+    .eea-btn-text:hover:not(:disabled) { text-decoration: underline; }
+    .eea-controls { display: flex; flex-direction: column; gap: 6px; }
+    .eea-grid2 { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; }
+    .eea-grid2 .eea-btn, .eea-finish .eea-btn { width: 100%; }
     .eea-card { background: var(--surface_default); border-radius: 8px; padding: 10px 12px; border-inline-start: 4px solid var(--hairline); }
     .eea-card.eea-green { border-inline-start-color: var(--safe); }
     .eea-card.eea-yellow { border-inline-start-color: var(--cautious_variant); }
@@ -4039,40 +4457,64 @@
     .eea-red .eea-addr .w-icon { color: var(--alarming); }
     .eea-held .eea-addr .w-icon { color: #7a5cc7; }
     .eea-grey .eea-addr .w-icon { color: var(--content_p3); }
-    .eea-addr { font-weight: 600; font-size: 14px; }
+    .eea-card-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 6px; }
+    .eea-addr { font-weight: 600; font-size: 14px; min-width: 0; }
+    .eea-tags { display: flex; gap: 4px; flex-shrink: 0; }
+    .eea-tag { font-size: 11px; padding: 1px 6px; border-radius: 4px; background: var(--background_default);
+      border: 1px solid var(--hairline); color: var(--content_p2); }
     .eea-jump { cursor: pointer; }
     .eea-jump:hover { color: var(--primary_variant); }
     .eea-jump .w-icon-current-location { color: var(--leading_icon); font-size: 14px; }
-    .eea-sub { color: var(--content_p3); font-size: 12px; margin-top: 2px; }
-    .eea-dec { margin-top: 6px; color: var(--content_p1); }
-    .eea-existing { margin-top: 6px; font-size: 12px; }
-    .eea-buttons, .eea-btnrow { display: flex; flex-wrap: wrap; gap: 6px; }
-    .eea-buttons { flex-direction: column; }
-    .eea-msg { min-height: 1.2em; color: var(--content_p2); font-size: 12px; }
-    .eea details { border-top: 1px solid var(--separator_default); padding-top: 8px; }
-    .eea summary { cursor: pointer; font-weight: 600; color: var(--content_p1); list-style-position: inside; }
-    .eea details > *:not(summary) { margin-top: 6px; }
-    .eea-item { padding: 2px 0; color: var(--content_p1); }
+    .eea-sub { color: var(--content_p3); font-size: 12px; margin-block-start: 2px; }
+    .eea-dec { margin-block-start: 6px; color: var(--content_p1); }
+    .eea-existing { margin-block-start: 6px; font-size: 12px; }
+    .eea-card-foot { display: flex; flex-wrap: wrap; gap: 6px; margin-block-start: 8px; padding-block-start: 8px;
+      border-block-start: 1px solid var(--separator_default); }
+    .eea-btnrow { display: flex; flex-wrap: wrap; gap: 6px; }
+    .eea-finish { display: flex; flex-direction: column; gap: 6px; margin-block-start: 8px; }
+    .eea-msg { color: var(--content_p2); font-size: 12px; }
+    .eea-drawer { display: flex; flex-direction: column; gap: 6px; padding-block-start: 2px; }
+    .eea-tabs { display: grid; grid-template-columns: repeat(3, 1fr); border-block-end: 1px solid var(--separator_default); }
+    .eea-tab { font: inherit; font-size: 12px; padding: 6px 2px; border: 0; border-block-end: 2px solid transparent;
+      background: transparent; color: var(--content_p2); cursor: pointer; text-align: center;
+      white-space: nowrap; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+    .eea-tab.active { color: var(--primary_variant); border-block-end-color: var(--primary, #0075e3); }
+    .eea-tab.eea-tab-alert:not(.active) { color: var(--cautious_variant); }
+    .eea-drawer-body { background: var(--background_default); border: 1px solid var(--hairline); border-radius: 8px; padding: 8px 10px; }
+    .eea-sec + .eea-sec { margin-block-start: 8px; padding-block-start: 8px; border-block-start: 1px solid var(--separator_default); }
+    .eea-sec-head { display: flex; align-items: center; justify-content: space-between; gap: 6px; font-size: 12px; font-weight: 600; margin-block-end: 4px; }
+    .eea-sec-acts { display: inline-flex; align-items: center; gap: 8px; }
+    .eea-other-head { margin-block-start: 6px; }
+    .eea-item { padding: 2px 0; color: var(--content_p1); font-size: 12px; }
+    .eea-muted { color: var(--content_p3); }
     .eea-link { cursor: pointer; color: var(--primary_variant); }
     .eea-link:hover { text-decoration: underline; }
-    .eea-log .eea-item { color: var(--content_p1); font-size: 12px; }
+    .eea-log-row { display: flex; align-items: flex-start; justify-content: space-between; gap: 6px; }
+    .eea-log-row .eea-item { flex: 1; min-width: 0; }
+    .eea-row-del { font: inherit; padding: 2px 4px; border: 0; background: transparent; color: var(--content_p3);
+      cursor: pointer; flex-shrink: 0; border-radius: 4px; }
+    .eea-row-del:hover:not(:disabled) { color: var(--alarming); }
+    .eea-log .eea-item { color: var(--content_p1); }
     .eea-log-green .w-icon { color: var(--safe); }
     .eea-log-yellow .w-icon { color: var(--cautious_variant); }
     .eea-log-red .w-icon { color: var(--alarming); }
     .eea-log-held .w-icon { color: #7a5cc7; }
     .eea-log-grey .w-icon { color: var(--content_p3); }
+    .eea-settings { display: flex; flex-direction: column; gap: 8px; }
+    .eea-offset-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+    .eea-offset-grid wz-text-input { min-width: 0; }
     .eea wz-text-input { display: block; }
     .eea-select { display: flex; flex-direction: column; gap: 2px; font-size: 12px; color: var(--content_p2); }
     .eea-select select { font: inherit; font-size: 13px; color: var(--content_default); background: var(--background_default);
       border: 1px solid var(--hairline_strong, #c5c9cc); border-radius: 6px; padding: 6px 8px; height: 34px; }
     .eea-select select:focus { outline: 2px solid var(--primary, #0075e3); outline-offset: -1px; }
-    .eea-filter-bar { display: flex; flex-wrap: wrap; gap: 4px; }
-    .eea-chip { font: inherit; font-size: 11px; padding: 3px 8px; border-radius: 999px; cursor: pointer;
-      border: 1px solid var(--hairline_strong, #c5c9cc); background: var(--background_default); color: var(--content_p1); }
-    .eea-chip.active { background: var(--primary, #0075e3); border-color: var(--primary, #0075e3); color: #ffffff; }
-    .eea-change-note { margin-top: 4px; font-size: 12px; color: var(--cautious_variant); }
+    .eea-filter-bar { display: grid; grid-template-columns: 1fr 1fr; gap: 4px; }
+    .eea-chip { font: inherit; font-size: 11px; padding: 4px 6px; border-radius: 6px; cursor: pointer; text-align: center;
+      border: 1px solid var(--hairline_strong, #c5c9cc); background: var(--background_default); color: var(--content_p1);
+      white-space: nowrap; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+    .eea-chip.active { background: var(--primary, #0075e3); border-color: var(--primary, #0075e3); color: var(--on_primary, #ffffff); }
+    .eea-change-note { margin-block-start: 4px; font-size: 12px; color: var(--cautious_variant); }
     .eea-change-note.eea-del { color: var(--alarming); }
-    .eea-finish { margin-top: 8px; }
   `;
 
   // Delayed registration lets other WME scripts claim their default shortcuts first.
@@ -4159,13 +4601,12 @@
     };
     const defs = [
       ['go', 'lisa / järgmine', 'A+g', whenIdle(() => go())],
-      ['exists', 'on olemas', 'A+e', whenIdle(() => markExists())],
       ['jump', 'näita aadressi kaardil', 'A+j', () => jumpToCurrent()],
       ['asHn', 'RPP asemel majanumber', 'A+h', whenIdle(() => addAsHouseNumber())],
       ['asRpp', 'lisa majanumbri asemel RPP', null, whenIdle(() => addAsRpp())],
       ['skip', 'jäta vahele', 'A+x', whenIdle(() => skip())],
       ['back', 'tagasi', 'A+b', whenIdle(() => back())],
-      ['accept', 'lisa rohelised vaates', 'A+v', whenIdle(() => acceptGreenInView())],
+      ['accept', 'lisa vaates', 'A+v', whenIdle(() => acceptGreenInView())],
       ['area', 'järgmine ala', 'A+n', whenIdle(() => nextArea())],
     ];
     await Promise.all(defs.map(([id, desc, keys, cb]) => shortcut(id, desc, keys, cb, saved, used)));
@@ -4241,11 +4682,7 @@
     if (pendingDeepLink && S.index?.counties?.[pendingDeepLink.county]?.[pendingDeepLink.municipality]) {
       const dl = pendingDeepLink;
       pendingDeepLink = null;
-      if (dl.mode === 'changes' && pendingChangesFor(dl.county, dl.municipality, dl.settlement).total > 0) {
-        await loadChangesForSettlement(dl.county, dl.municipality, dl.settlement);
-      } else {
-        await loadSettlement(dl.county, dl.municipality, dl.settlement);
-      }
+      await loadArea(dl, dl.mode === 'changes');
       return;
     }
     const last = load('last', {});
@@ -4293,7 +4730,7 @@
   if (typeof module !== 'undefined') {
     module.exports = { plusCode, addBusStop, hnSwitch, rppSwitch, nextAutoIndex, rememberCity, noteLinkReview, inView, flushProgress, chooseGoogleMatch, linkText, logEvent, logDecision, refreshCurrent, dataQuiet, _dataArrived: () => noteDataArrival(null), apply, placeSpot, entryPoint, normStreet, normCity, normCounty, wantedCity, nearestOnLine, orderQueue, houseKey, evaluate,
       parseDeepLinkHash, encodeDeltaIds, decodeDeltaIds, asulaKey, pendingChangesFor, settlementMatchesFilter, areaCounts, filteredAreaLists, mergeSharedProgress, buildChangedQueue, nextWorkSettlement, deleteExisting, pushSharedProgress, resetSharedProgress, markAreaGreen, loadTrackerData, invalidateTrackerCounts,
-      drawCurrent, drawLog, clearCurrentLayer, refreshUnsaved, go, acceptGreenInView, convertRppToHn, addAsRpp, normalizeShortcutKeys, formatEtDate,
+      drawCurrent, drawLog, clearCurrentLayer, refreshUnsaved, go, acceptGreenInView, convertRppToHn, addAsRpp, normalizeShortcutKeys, formatEtDate, canMarkAreaGreen, deleteLoggedObject,
       loadProgress, onSaved, setProgress, _setSdk: s => { sdk = s; }, _state: S };
   }
 })();
